@@ -3643,7 +3643,7 @@ function trApplyScale() {
     var el = document.getElementById('tr-scale-input');
     if (!el) return;
     // Tolerate "120", "120m", " 120 m" alike.
-    var v = parseFloat(String(el.value).replace(/[^0-9.]/g, ''));
+    var v = wpTypedAlt(el.value);
     if (isFinite(v) && v > 0) {
         trScaleM = Math.min(TR_SCALE_MAX, Math.max(TR_SCALE_MIN, v));
         trRenderTerrainRadar();

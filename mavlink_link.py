@@ -4578,7 +4578,7 @@ class MavlinkLink(QThread):
                     float(alt_relative_m),  # z: target altitude
                 )
             self.command_feedback.emit(
-                f"Requested altitude change: {alt_relative_m:.0f} m relative"
+                f"Requested altitude change: {alt_relative_m:g} m relative"
             )
         except Exception as e:
             self.command_feedback.emit(f"Failed to change altitude: {e}")

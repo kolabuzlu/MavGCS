@@ -315,6 +315,7 @@ if CPU_RASTERISATION:
 
 import math
 import html
+import re
 import time
 from collections import deque
 from datetime import datetime
@@ -1737,6 +1738,101 @@ class FlightSummaryDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(written.parent)))
 
 
+class NumberBox(QDoubleSpinBox):
+    """A number box where a comma and a point are both the decimal point.
+
+    Qt reads the one the computer's region does not use as a thousands
+    mark, and drops it: with English settings 82,5 became 825, with Turkish
+    ones 82.5 did, and Change Altitude sent the aircraft there (the pilot,
+    2026-12-26). It does here exactly what the region's own point does, and
+    stays on the screen as it was typed.
+
+    A real thousand, 1,200 where that is how it is written, stays one.
+    """
+
+    # Set for a box that shows a whole number whole, with no ".0" to it.
+    whole = False
+
+    def textFromValue(self, value):
+        text = super().textFromValue(value)
+        if self.whole and text.endswith(self.locale().decimalPoint() + "0"):
+            return text[:-2]
+        return text
+
+    def _misread(self, text):
+        """(digits before, mark, digits after) of a lone mark that is not
+        this region's decimal point, or None."""
+        found = re.fullmatch(r"\s*[-+]?([0-9]*)([.,])([0-9]*)\s*",
+                             text.replace(self.suffix(), ""))
+        if found is None or found[2] == self.locale().decimalPoint():
+            return None
+        return found.groups()
+
+    def _may_be_thousands(self, head, mark, tail):
+        """Whether it could still be one, with three figures to follow."""
+        most = max(abs(self.minimum()), abs(self.maximum()))
+        return (mark == self.locale().groupSeparator() and len(tail) <= 3
+                and 1 <= len(head) <= 3 and head[0] != "0"
+                and int(head) * 1000 <= most)
+
+    def validate(self, text, pos):
+        parts = self._misread(text)
+        if parts and not self._may_be_thousands(*parts):
+            read = text.replace(parts[1], self.locale().decimalPoint())
+            return super().validate(read, pos)[0], text, pos
+        return super().validate(text, pos)
+
+    def valueFromText(self, text):
+        parts = self._misread(text)
+        if parts and not (len(parts[2]) == 3
+                          and self._may_be_thousands(*parts)):
+            head, _mark, tail = parts
+            value = float("%s.%s" % (head or "0",
+                                     tail[:self.decimals()] or "0"))
+            return -value if text.strip().startswith("-") else value
+        return super().valueFromText(text)
+
+
+def ask_number(parent, title, label, value, minValue, maxValue, decimals,
+               tenths=False):
+    """QInputDialog.getDouble, with a NumberBox in it: (number, accepted).
+
+    Laid out as Qt lays that one out, which cannot be given another box.
+    With tenths, a whole number is offered and shown as it is without, and
+    82.5 can be typed over it.
+    """
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    layout = QVBoxLayout(dialog)
+    layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinAndMaxSize)
+    text = QLabel(label)
+    text.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+    box = NumberBox()
+    box.setDecimals(decimals)
+    box.setRange(minValue, maxValue)
+    box.setValue(value)
+    if tenths:
+        box.whole = True
+        box.setDecimals(1)
+    box.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+    text.setBuddy(box)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                               | QDialogButtonBox.StandardButton.Cancel)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+    box.lineEdit().textChanged.connect(
+        lambda _text: ok.setEnabled(box.hasAcceptableInput()))
+    for widget in (text, box, buttons):
+        layout.addWidget(widget)
+    box.setFocus()
+    box.selectAll()
+    accepted = dialog.exec() == QDialog.DialogCode.Accepted
+    number = float(box.value())
+    dialog.deleteLater()
+    return number, accepted
+
+
 class FlyToDialog(QDialog):
     """Type a coordinate and send the vehicle there.
 
@@ -1754,7 +1850,7 @@ class FlyToDialog(QDialog):
         self.lat_edit.setPlaceholderText("41.269549")
         self.lon_edit = QLineEdit()
         self.lon_edit.setPlaceholderText("36.364060")
-        self.alt_spin = QDoubleSpinBox()
+        self.alt_spin = NumberBox()
         self.alt_spin.setRange(0.0, 1000.0)
         self.alt_spin.setDecimals(0)
         self.alt_spin.setValue(default_alt)
@@ -2990,7 +3086,7 @@ class MissionStartDialog(QDialog):
             % (count, "" if count == 1 else "s")))
 
         form = QFormLayout()
-        self.alt_spin = QDoubleSpinBox()
+        self.alt_spin = NumberBox()
         self.alt_spin.setRange(0.0, 1000.0)
         self.alt_spin.setDecimals(0)
         self.alt_spin.setSuffix(" m")
@@ -4344,7 +4440,7 @@ class GuidedControlPanel(QGroupBox):
         _set_button_height(self)
 
     def _prompt_speed(self):
-        speed, ok = QInputDialog.getDouble(
+        speed, ok = ask_number(
             self, "Change Speed", "New target airspeed (m/s):",
             value=self._last_speed, minValue=0.0, maxValue=100.0, decimals=1,
         )
@@ -4353,16 +4449,17 @@ class GuidedControlPanel(QGroupBox):
             self.speed_requested.emit(speed)
 
     def _prompt_altitude(self):
-        alt, ok = QInputDialog.getDouble(
+        alt, ok = ask_number(
             self, "Change Altitude", "New target altitude (m, relative to home):",
             value=self._last_alt, minValue=0.0, maxValue=10000.0, decimals=0,
+            tenths=True,
         )
         if ok:
             self._last_alt = alt
             self.altitude_requested.emit(alt)
 
     def _prompt_loiter_radius(self):
-        radius, ok = QInputDialog.getDouble(
+        radius, ok = ask_number(
             self, "Change Loiter Radius",
             "New loiter radius (m)\n(negative = counter-clockwise):",
             value=self._last_loiter_radius,
@@ -6185,7 +6282,7 @@ class MainWindow(QMainWindow):
         # there weren't any.
         self.on_clear_waypoints()
 
-        alt, ok = QInputDialog.getDouble(
+        alt, ok = ask_number(
             self,
             "Fly to Here",
             f"Target: {lat:.6f}, {lon:.6f}\n\nRelative altitude (m):",

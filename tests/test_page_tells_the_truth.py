@@ -108,11 +108,13 @@ var allWaypointLayers = [], sentLayers = [], waypointMarkers = [];
 var fenceMarkers = [], fencePoints = [], fenceShape = null, fenceLive = null;
 var fenceArmed = false, fenceNotSent = false;
 var trFan = null, TR_HALF_ANGLE = 60;
+var TR_SCALE_MIN = 5, TR_SCALE_MAX = 2000, trScaleM = 120;
+function trRenderTerrainRadar() {}
 """
 NAMES = ("wpTypedAlt", "applyWaypoint", "wpIsDirty", "noteMissionSending",
          "markMissionSent", "setWaypointKind", "refreshWaypointIcons",
          "setFenceAccepted", "setFenceArmed", "setFenceFailed", "clearFence",
-         "trBuildTerrainGeometry")
+         "trBuildTerrainGeometry", "trApplyScale")
 engine = QJSEngine()
 result = engine.evaluate(STAND_INS + "\n".join(map(function_source, NAMES)))
 if result.isError():
@@ -226,6 +228,14 @@ note("some of it known: the radar, as before",
      radar("[null, 12, null, null]") == ("block", "none"))
 note("open sea at 0 m is known ground",
      radar("[0, 0, 0, 0]") == ("block", "none"))
+
+# The scale it is coloured by: a comma was dropped here too.
+for typed, want in (("82,5", 82.5), ("82.5", 82.5), ("120m", 120),
+                    (" 150 m", 150), ("1,200", 1200), ("9999", 2000)):
+    js("trScaleM = 120; document.getElementById('tr-scale-input').value = %r;"
+       " trApplyScale()" % typed)
+    note("scale typed as %s: %g m" % (typed.strip(), want),
+         js("trScaleM") == want, js("trScaleM"))
 
 print("")
 if fails:
