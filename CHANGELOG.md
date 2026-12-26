@@ -1,5 +1,7 @@
 # MavGCS Changelog
 
+## V2.5.5 - Bug fixes and improvements.
+
 ## V2.5.4 - Bug fixes and improvements.
 
 ## V2.5.3 - Bug fixes and improvements.
