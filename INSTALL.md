@@ -8,7 +8,7 @@ and run **MavGCS.exe**. No setup needed.
 
 ### macOS
 
-Download `MavGCS-<version>-macos-x86_64.zip` from the
+Download `MavGCS-<version>-x86_64-macos.zip` from the
 [Releases page](https://github.com/kolabuzlu/MavGCS/releases) and drag
 **MavGCS.app** to your Applications folder.
 

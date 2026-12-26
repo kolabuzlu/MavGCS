@@ -30,7 +30,7 @@ Created by **Derin Hakan Karakurt**
 **Windows** - download `MavGCS-<version>-windows.zip` from the
 [Releases page](https://github.com/kolabuzlu/MavGCS/releases), extract it, and run **MavGCS.exe**. No setup needed.
 
-**macOS** - download `MavGCS-<version>-macos-x86_64.zip` from the same
+**macOS** - download `MavGCS-<version>-x86_64-macos.zip` from the same
 page and drag **MavGCS.app** to Applications. The app is unsigned, so the
 first launch needs one command to clear the download quarantine - macOS
 reports an unsigned app as "damaged", which it is not. See
