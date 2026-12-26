@@ -2,8 +2,10 @@
 
 From the review of V2.5.4 (2026-12-26): a reply cut off half-way ended the
 traffic thread until MavGCS was restarted, and with both feeds failing the
-last contacts stayed on the map for two minutes and more, as if live. The
-real AdsbWorker, with the feeds' answers standing in for the feeds.
+last contacts stayed on the map for two minutes and more, as if live. On
+V2.5.5 aircraft only the second feed sees went from the map at every poll,
+until it had answered. The real AdsbWorker, with the feeds' answers standing
+in for the feeds.
 """
 
 import http.client
@@ -86,9 +88,11 @@ class Traffic:
         self.worker.contacts_ready.connect(
             self.draw, Qt.ConnectionType.DirectConnection)
         self.worker._enabled = True
+        self.drawn = []
 
     def draw(self, contacts):
         self.map = sorted(c["hex"] for c in contacts)
+        self.drawn.append(self.map)
 
     def poll(self, fi, lol, after=5.0):
         """One poll, `after` seconds on. False if it ended the thread."""
@@ -136,6 +140,31 @@ note("the working feed's traffic stays up", t.map == ["aaa"], t.map)
 t = Traffic()
 t.poll(FI, (18.0, DOWN))
 note("even while the other takes 18 s to fail", t.map == ["aaa"], t.map)
+
+print("")
+print("4. aircraft only the second feed sees")
+t = Traffic()
+t.poll(FI, LOL)
+t.drawn.clear()
+t.poll(FI, LOL)
+note("are on the map all the way through the next poll",
+     all(d == ["aaa", "bbb"] for d in t.drawn), t.drawn)
+t.poll(FI, {"ac": []})
+note("gone once it no longer sees them", t.map == ["aaa"], t.map)
+t.poll(FI, LOL)
+t.poll(FI, DOWN)
+note("and gone when it stops answering, as before", t.map == ["aaa"], t.map)
+t.poll({"aircraft": []}, LOL, after=200.0)
+note("those the first no longer sees go too", t.map == ["bbb"], t.map)
+moved = dict(contact("bbb"), lat=40.5)
+t.poll(FI, LOL)
+seen = []
+t.worker.contacts_ready.connect(
+    lambda c: seen.append({x["hex"]: x["lat"] for x in c}),
+    Qt.ConnectionType.DirectConnection)
+t.poll({"aircraft": [contact("aaa"), moved]}, LOL)
+note("one the first feed now sees is drawn where it says",
+     [s["bbb"] for s in seen] == [40.5] * len(seen) and seen, seen)
 
 print("")
 if fails:

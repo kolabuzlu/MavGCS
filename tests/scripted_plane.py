@@ -40,6 +40,9 @@ class Plane:
                             "BATT_LOW_MAH": 1500.0, "TERRAIN_FOLLOW": 0.0},
                            **params)
         self.lose_reads = {}        # name -> how many reads go unanswered
+        self.lose_writes = {}       # name -> how many writes never arrive
+        self.lose_items = {}        # seq -> how many times it never arrives
+        self.lose_next = {}         # message type -> the same, for the rest
         self.mode = LOITER
         self.armed = True
         self.items = {0: [], 1: []}     # mission type -> the list held
@@ -119,6 +122,16 @@ class Plane:
 
     def _obey(self, msg):
         t = msg.get_type()
+        if self.lose_next.get(t, 0) > 0:
+            self.lose_next[t] -= 1
+            return
+        if t == "PARAM_SET" and self.lose_writes.get(msg.param_id, 0) > 0:
+            self.lose_writes[msg.param_id] -= 1
+            return
+        if (t == "MISSION_ITEM_INT" and msg.current != 3
+                and self.lose_items.get(msg.seq, 0) > 0):
+            self.lose_items[msg.seq] -= 1
+            return
         if t == "PARAM_REQUEST_READ":
             name = msg.param_id
             if self.lose_reads.get(name, 0) > 0:

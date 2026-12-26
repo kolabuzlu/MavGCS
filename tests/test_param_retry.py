@@ -58,7 +58,9 @@ class Link:
         self._send_lock = threading.Lock()
         self._want_elevator = True
         self._was_armed = False       # on the ground, as it must be
+        self._heard_armed = False
         self._elevator_ch = None
+        self._elevator_mixed = False
         self._elevator_min = self._elevator_max = self._elevator_trim = None
         self._elevator_reversed = False
         self._elevator_half_us = 400.0

@@ -16,6 +16,37 @@ numbered part failed on V2.5.4:
 7. A setting lost on connecting stayed lost: no battery reserve.
 8. A second battery's figures were read as the first one's.
 9. Cancel during a parameter read asked for the whole list again.
+
+And these on V2.5.5:
+
+10. The last waypoint lost in the moment Change Altitude was pressed never
+    reached the aircraft: its answer ends the upload, and the aircraft asking
+    for the waypoint again was not heard.
+11. A waypoint asked for twice and sent twice ended the upload: the aircraft
+    drops the spare, and says so.
+12. "Cleared onboard mission" was said whatever the aircraft answered, and
+    when it did not answer at all.
+13. The one write that adds the polygon to FENCE_TYPE lost: the fence was
+    shown as armed, and the aircraft ignored its corners.
+14. A Start Mission that failed left nothing to press but Update.
+
+And these are what the first fixes of 10 to 14 got wrong, found by a second
+reader before they were released. V2.5.5 had them right, but for the two
+marked *:
+
+15. AUTO waited, to be sure of the mission, and then undid an RTL chosen in
+    the meantime. It does not wait.
+16. The spare of the last waypoint, or of any other, was taken for a refusal:
+    of the mission, or of a Clear. * Change Altitude's answer was taken for
+    that of a Clear which never arrived.
+17. A fence cleared again at once, or switched off in the parameter window,
+    came back on. * And one confirmed late was
+    shown as armed without its polygon.
+
+And one the user decided, 2026-12-26:
+
+18. RTL pressed while Start Mission is uploading was undone by the AUTO at the
+    end of it. RTL wins; nothing else about the start of a mission changes.
 """
 
 import os
@@ -50,6 +81,28 @@ def note(name, ok, detail=""):
 # Seconds between asking again; short here, so that a check takes moments.
 MavlinkLink.LIMITS_EVERY_S = 0.3
 MavlinkLink.FENCE_ENFORCE_EVERY_S = 0.3
+
+
+ACCEPTED, ERROR = M.MAV_MISSION_ACCEPTED, M.MAV_MISSION_ERROR
+
+
+class Held:
+    """The aircraft's answers of these types, kept back until let go."""
+
+    def __init__(self, plane, *types):
+        self.plane, self.types, self.kept = plane, types, []
+        self.say, plane.say = plane.say, self.hold
+
+    def hold(self, msg):
+        if msg.get_type() in self.types:
+            self.kept.append(msg)
+        else:
+            self.say(msg)
+
+    def let_go(self):
+        self.plane.say = self.say
+        for msg in self.kept:
+            self.say(msg)
 
 
 class Link:
@@ -470,6 +523,284 @@ for what, reports, wanted in (
         note(what, set(it.power) == wanted, sorted(set(it.power)))
 
 print("")
+print("10. Change Altitude in the moment the last waypoint is lost")
+with Link(Plane()) as it:
+    it.plane.lose_items = {6: 1}
+    it.link.upload_and_start_mission(ROUTE, 100.0)
+    it.wait(lambda: 6 in [m.seq for m in it.plane.sent("MISSION_ITEM_INT")])
+    it.link.change_altitude(80.0)
+    note("AUTO starts, as it always has", it.wait(
+        lambda: it.plane.mode == AUTO) and it.missions == ["ok"])
+    count = len(it.plane.sent("MISSION_ITEM_INT"))
+    it.plane._ask(3)
+    time.sleep(0.2)
+    note("nobody is sent any other waypoint of it",
+         len(it.plane.sent("MISSION_ITEM_INT")) == count)
+    it.plane._ask(6)            # as ArduPilot does after a second
+    note("and the last waypoint is sent when it is asked for again",
+         it.wait(lambda: len(it.plane.items[0]) == 7),
+         "%d items" % len(it.plane.items[0]))
+    # The next mission at once, while an answer about a spare of that
+    # waypoint is still on its way.
+    held = Held(it.plane, "MISSION_ACK")
+    it.link.upload_and_start_mission(ROUTE[:4], 100.0, restart=False)
+    it.wait(lambda: held.kept)
+    held.kept.insert(0, M.MAVLink_mission_ack_message(255, 190, ERROR, 0))
+    held.let_go()
+    note("nor does that one stand in the way of the next mission",
+         it.wait(lambda: it.missions == ["ok", "ok"])
+         and len(it.plane.items[0]) == 5, (it.missions, it.said[-1]))
+    count = len(it.plane.sent("MISSION_ITEM_INT"))
+    it.link._late_until = 0.0
+    it.plane.coming = [0, 7, []]
+    it.plane._ask(6)
+    time.sleep(0.2)
+    note("but not for ever", len(it.plane.sent("MISSION_ITEM_INT")) == count)
+with Link(Plane()) as it:
+    it.plane.lose_items = {6: 1}
+    it.link.upload_and_start_mission(ROUTE, 100.0)
+    it.wait(lambda: 6 in [m.seq for m in it.plane.sent("MISSION_ITEM_INT")])
+    it.link.change_altitude(80.0)
+    it.wait(lambda: it.plane.mode == AUTO)
+    it.link.clear_mission()
+    count = len(it.plane.sent("MISSION_ITEM_INT"))
+    it.plane._ask(6)
+    time.sleep(0.2)
+    note("nor after Clear", len(it.plane.sent("MISSION_ITEM_INT")) == count)
+
+print("")
+print("11. a waypoint the aircraft had already")
+with Link(Plane()) as it:
+    it.plane.stop_asking_at = 3
+    it.link.upload_and_start_mission(ROUTE, 100.0)
+    it.wait(lambda: len(it.plane.sent("MISSION_ITEM_INT")) == 3)
+    it.plane._ack(M.MAV_MISSION_INVALID_SEQUENCE, 0)
+    time.sleep(0.2)
+    note("does not end the upload",
+         it.link._mission_state == "uploading", it.said[-1])
+    it.plane.carry_on()
+    note("and the mission arrives whole",
+         it.wait(lambda: it.plane.mode == AUTO)
+         and len(it.plane.items[0]) == 7)
+
+print("")
+print("12. what is said about a Clear")
+MavlinkLink.CLEAR_ANSWER_S = 0.6
+for what, lose, words in (
+        ("obeyed", {}, "Cleared onboard mission"),
+        ("refused, LOITER never having arrived", {"COMMAND_LONG": 1},
+         "did not clear its mission"),
+        ("never arrived", {"MISSION_CLEAR_ALL": 1}, "No answer to the clear")):
+    with Link(Plane()) as it:
+        it.link.upload_and_start_mission(ROUTE, 100.0)
+        it.wait(lambda: it.plane.mode == AUTO and it.missions)
+        it.said.clear()
+        it.plane.lose_next = dict(lose)
+        it.link.clear_mission()
+        it.wait(lambda: any(words in t for t in it.said), 3.0)
+        time.sleep(0.8)
+        cleared = any("Cleared onboard mission" in t for t in it.said)
+        note(what, any(words in t for t in it.said)
+             and cleared == (not it.plane.items[0]),
+             "%d items left; %s" % (len(it.plane.items[0]), it.said[-1]))
+
+print("")
+print("13. the write that adds the polygon lost, the fence off before")
+for what, lose in (("lost once", 1), ("lost twice", 2)):
+    plane = Plane(FENCE_ENABLE=0.0, FENCE_TYPE=3.0)
+    plane.lose_writes = {"FENCE_TYPE": lose}
+    with Link(plane) as it:
+        it.link.upload_fence(BOX)
+        it.wait(lambda: it.fence)
+        it.fence_on.clear()
+        early = []
+        it.link.fence_enabled_update.connect(
+            lambda on: early.append((on, plane.enforced & POLYGON)),
+            Qt.ConnectionType.DirectConnection)
+        it.link.set_fence_enabled(True)
+        it.wait(lambda: any(on for on, _p in early), 4.0)
+        note("%s: written again, and only then shown as armed" % what,
+             early[-1:] == [(True, POLYGON)] and all(p for on, p in early if on)
+             and plane.params["FENCE_TYPE"] == 7.0, early)
+plane = Plane(FENCE_ENABLE=0.0, FENCE_TYPE=3.0)
+plane.lose_writes = {"FENCE_TYPE": 99}
+with Link(plane) as it:
+    it.link.upload_fence(BOX)
+    it.wait(lambda: it.fence)
+    it.fence_on.clear()
+    it.link.set_fence_enabled(True)
+    warned = it.wait(lambda: any("do not rely on it" in t for t in it.said))
+    note("never got through: said out loud, and never shown as armed",
+         warned and True not in it.fence_on, it.fence_on)
+
+print("")
+print("14. a Start Mission that failed")
+for what, restart, words in (("Start", True, "Try Start Mission again"),
+                             ("Update", False, "Press Update again")):
+    with Link(Plane()) as it:
+        failed = []
+        if hasattr(it.link, "mission_start_failed"):
+            it.link.mission_start_failed.connect(
+                lambda: failed.append(1), Qt.ConnectionType.DirectConnection)
+        it.plane.lose_next = {"MISSION_CLEAR_ALL": 1}
+        it.link.upload_and_start_mission(ROUTE, 100.0, restart=restart)
+        it.link._mission_deadline = 0.0
+        it.wait(lambda: any("timed out" in t for t in it.said))
+        time.sleep(0.05)
+        note("%s: told what to press, and the window hears of it: %s" % (
+            what, restart), words in it.said[-1]
+            and bool(failed) == restart, it.said[-1])
+
+
+print("")
+print("15. a mode chosen just after the mission has arrived")
+for what, lost in (("and Change Altitude's answer", 0),
+                   ("and Change Altitude lost", 1)):
+    with Link(Plane()) as it:
+        it.plane.stop_asking_at = 4
+        it.link.upload_and_start_mission(ROUTE, 100.0)
+        it.wait(lambda: len(it.plane.sent("MISSION_ITEM_INT")) == 4)
+        it.plane.lose_next = {"MISSION_ITEM": lost}
+        it.link.change_altitude(80.0)
+        it.plane.carry_on()
+        it.wait(lambda: len(it.plane.items[0]) == 7)
+        came = time.time()
+        started = it.wait(lambda: it.plane.mode == AUTO)
+        note("%s: AUTO does not wait" % what, started
+             and time.time() - came < 0.5 and it.plane.place == 1)
+        it.link.set_mode("RTL")
+        it.wait(lambda: it.plane.mode == 11)
+        time.sleep(0.3)
+        note("RTL after it stays", it.plane.mode == 11
+             and it.missions == ["ok"], it.plane.mode)
+
+print("")
+print("16. answers about something else")
+SPARE = M.MAV_MISSION_INVALID_SEQUENCE
+with Link(Plane()) as it:
+    held = Held(it.plane, "MISSION_ACK")
+    it.link.upload_and_start_mission(ROUTE, 100.0)
+    it.wait(lambda: it.plane.sent("MISSION_CLEAR_ALL"))
+    held.let_go()
+    held = Held(it.plane, "MISSION_ACK")
+    it.wait(lambda: held.kept)
+    it.plane.coming = [0, 7, []]
+    it.plane._ask(6)            # and so it is sent twice
+    it.wait(lambda: len([m for m in it.plane.sent("MISSION_ITEM_INT")
+                         if m.seq == 6]) == 2)
+    it.plane.coming = None
+    it.link.change_altitude(80.0)
+    it.wait(lambda: it.plane.sent("MISSION_ITEM"))
+    held.kept = [M.MAVLink_mission_ack_message(255, 190, a, 0)
+                 for a in (ACCEPTED, ERROR, ACCEPTED)]
+    held.let_go()
+    it.wait(lambda: it.plane.mode == AUTO)
+    time.sleep(0.1)
+    note("the last waypoint sent twice: the mission starts",
+         it.plane.mode == AUTO and it.missions == ["ok"]
+         and not any("failed" in t for t in it.said), it.said[-1])
+
+MavlinkLink.CLEAR_ANSWER_S = 1.0
+MavlinkLink.CLEAR_REFUSED_S = 0.4
+YES, NO, SILENT = ("Cleared onboard mission", "did not clear its mission",
+                   "No answer to the clear")
+for what, answers, words in (
+        ("a spare waypoint first", (SPARE, ACCEPTED), YES),
+        ("a spare that found the upload over", (ERROR, ACCEPTED), YES),
+        ("really refused", (ERROR,), NO)):
+    with Link(Plane()) as it:
+        held = Held(it.plane, "MISSION_ACK")
+        it.link.clear_mission()
+        it.wait(lambda: held.kept)
+        time.sleep(0.05)
+        held.kept = [M.MAVLink_mission_ack_message(255, 190, a, 0)
+                     for a in answers]
+        held.let_go()
+        it.wait(lambda: any(words in t for t in it.said), 3.0)
+        time.sleep(0.5)
+        note("Clear, %s" % what, [w for w in (YES, NO, SILENT)
+                                  if any(w in t for t in it.said)] == [words],
+             it.said[-1])
+for what, lose, words in (
+        ("the Clear lost", {"MISSION_CLEAR_ALL": 1}, SILENT),
+        ("nothing lost", {}, YES)):
+    with Link(Plane()) as it:
+        it.plane.lose_next = dict(lose)
+        it.link.clear_mission()
+        it.wait(lambda: it.plane.sent("MISSION_CLEAR_ALL"))
+        it.link.change_altitude(80.0)
+        it.wait(lambda: any(words in t for t in it.said), 3.0)
+        time.sleep(0.2)
+        note("Clear and Change Altitude, %s" % what,
+             [w for w in (YES, NO, SILENT)
+              if any(w in t for t in it.said)] == [words], it.said[-1])
+with Link(Plane()) as it:
+    held = Held(it.plane, "MISSION_ACK")
+    it.link.clear_mission()
+    it.wait(lambda: held.kept)
+    it.link.upload_fence(BOX)
+    held.let_go()
+    it.wait(lambda: it.fence)
+    time.sleep(1.2)
+    note("Clear, and a fence sent before its answer: both are heard",
+         any(YES in t for t in it.said) and it.fence == ["ok"]
+         and not any(SILENT in t for t in it.said)
+         and len(it.plane.items[1]) == 4, it.said[-1])
+
+print("")
+print("17. a fence switched on, and what is heard of it late")
+for what, lose in (("FENCE_TYPE lost", {"FENCE_TYPE": 1}), ("nothing lost", {})):
+    with Link(Plane(FENCE_ENABLE=0.0, FENCE_TYPE=3.0)) as it:
+        it.link.upload_fence(BOX)
+        it.wait(lambda: it.fence)
+        it.plane.lose_writes = dict(lose)
+        held = Held(it.plane, "PARAM_VALUE")
+        it.link.set_fence_enabled(True)
+        it.wait(lambda: it.plane.params["FENCE_ENABLE"] == 1.0)
+        it.link.cancel_fence_upload()
+        it.link.set_fence_enabled(False)        # Clear, on the map
+        it.wait(lambda: it.plane.params["FENCE_ENABLE"] == 0.0)
+        it.fence_on.clear()
+        held.let_go()
+        time.sleep(0.9)
+        note("cleared again at once, %s: it stays off" % what,
+             it.plane.enforced == 0 and it.plane.params["FENCE_ENABLE"] == 0.0
+             and it.fence_on[-1:] == [False], it.fence_on)
+with Link(Plane(FENCE_ENABLE=0.0, FENCE_TYPE=3.0)) as it:
+    it.link.upload_fence(BOX)
+    it.wait(lambda: it.fence)
+    it.plane.lose_writes = {"FENCE_TYPE": 1}
+    held = Held(it.plane, "COMMAND_ACK")        # so it is asked for again
+    it.link.set_fence_enabled(True)
+    it.wait(lambda: it.plane.enforced & POLYGON)
+    it.link.write_parameters({"FENCE_ENABLE": (0.0, 2)})
+    it.wait(lambda: it.plane.params["FENCE_ENABLE"] == 0.0)
+    time.sleep(0.9)
+    held.let_go()
+    time.sleep(0.2)
+    note("switched off in the parameter window: it stays off",
+         it.plane.enforced == 0 and it.fence_on[-1:] == [False],
+         (it.plane.enforced, it.fence_on))
+MavlinkLink.FENCE_CONFIRM_S = 0.2
+with Link(Plane(FENCE_ENABLE=0.0, FENCE_TYPE=3.0)) as it:
+    it.link.upload_fence(BOX)
+    it.wait(lambda: it.fence)
+    it.plane.lose_writes = {"FENCE_TYPE": 1}
+    held = Held(it.plane, "PARAM_VALUE")
+    early = []
+    it.link.fence_enabled_update.connect(
+        lambda on: early.append((on, it.plane.enforced & POLYGON)),
+        Qt.ConnectionType.DirectConnection)
+    it.link.set_fence_enabled(True)
+    it.wait(lambda: any("did not confirm the fence" in t for t in it.said))
+    held.let_go()
+    it.wait(lambda: any(on for on, _p in early))
+    note("confirmed late: armed only once the polygon is enforced",
+         early[-1:] == [(True, POLYGON)] and all(p for on, p in early if on),
+         early)
+MavlinkLink.FENCE_CONFIRM_S = 3.0
+
+print("")
 print("9. Cancel during a parameter read")
 plane = Plane()
 plane.armed = False             # they are not read in flight
@@ -482,6 +813,83 @@ with Link(plane) as it:
     time.sleep(0.3)
     note("the whole list is not asked for",
          not it.plane.sent("PARAM_REQUEST_LIST"), it.said[-2:])
+
+print("")
+print("18. RTL while the mission is on its way")
+RTL, QRTL = 11, 21
+
+
+def on_its_way(it, meanwhile):
+    """Start Mission; halfway, this; then the rest of the upload. How the
+    aircraft ends up, a moment after it has all of it."""
+    it.plane.stop_asking_at = 4
+    seen = len(it.plane.sent("MISSION_ITEM_INT"))
+    done = len(it.missions)
+    it.plane.items[0] = []
+    it.link.upload_and_start_mission(ROUTE, 100.0)
+    it.wait(lambda: len(it.plane.sent("MISSION_ITEM_INT")) == seen + 4)
+    meanwhile()
+    time.sleep(0.2)
+    it.plane.carry_on()
+    it.wait(lambda: len(it.missions) > done)
+    time.sleep(0.3)
+    return it.plane.mode
+
+
+def known(it, mode):
+    it.plane.report(mode=mode)
+    name = {AUTO: "AUTO", LOITER: "LOITER", RTL: "RTL"}[mode]
+    return it.wait(lambda: it.link._vehicle_mode == name)
+
+
+for name, number in (("RTL", RTL), ("QRTL", QRTL)):
+    with Link(Plane()) as it:
+        known(it, LOITER)
+        ends = on_its_way(it, lambda: it.link.set_mode(name))
+        note("%s pressed: it stays" % name, ends == number, ends)
+        note("the mission is aboard, and is said not to have started",
+             len(it.plane.items[0]) == 7 and "AUTO not started" in it.said[-1],
+             it.said[-1])
+        it.link.set_mode("AUTO")
+        note("AUTO pressed then: flown from waypoint 1", it.wait(
+            lambda: it.plane.mode == AUTO) and it.plane.place == 1)
+        known(it, LOITER)
+        ends = on_its_way(it, lambda: None)
+        note("the next Start Mission starts", ends == AUTO, ends)
+with Link(Plane()) as it:
+    known(it, LOITER)
+    it.plane.lose_next = {"COMMAND_LONG": 1}
+    ends = on_its_way(it, lambda: it.link.set_mode("RTL"))
+    note("RTL lost on the way: no AUTO, and it is sent again",
+         ends != AUTO and it.wait(lambda: it.plane.mode == RTL, 6.0), ends)
+with Link(Plane()) as it:
+    known(it, LOITER)
+    ends = on_its_way(it, lambda: it.plane.report(mode=RTL))
+    note("RTL from the transmitter, or a failsafe: it stays", ends == RTL, ends)
+with Link(Plane()) as it:
+    known(it, LOITER)
+    ends = on_its_way(it, lambda: (it.link.set_mode("RTL"),
+                                   it.link.set_mode("AUTO")))
+    note("RTL and then AUTO pressed: AUTO", ends == AUTO, ends)
+with Link(Plane()) as it:
+    known(it, LOITER)
+    ends = on_its_way(it, lambda: it.link.set_mode("LOITER"))
+    note("any other mode: AUTO, as before", ends == AUTO, ends)
+with Link(Plane()) as it:
+    known(it, RTL)
+    ends = on_its_way(it, lambda: it.plane.report())
+    note("Start Mission pressed in RTL: AUTO, as before", ends == AUTO, ends)
+with Link(Plane()) as it:
+    known(it, LOITER)
+    held = Held(it.plane, "HEARTBEAT")
+    it.link.set_mode("RTL")
+    ends = on_its_way(it, held.let_go)
+    note("and pressed right after RTL: AUTO, as before", ends == AUTO, ends)
+with Link(Plane()) as it:
+    known(it, AUTO)
+    ends = on_its_way(it, lambda: it.plane.report(mode=RTL))
+    note("the old mission ran out meanwhile: the new one starts, as before",
+         ends == AUTO, ends)
 
 print("")
 if fails:

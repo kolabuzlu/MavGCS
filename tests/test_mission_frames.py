@@ -380,6 +380,7 @@ class Recorder:
 
     def upload_and_start_mission(self, waypoints, alt, restart=True):
         self.uploaded.append((list(waypoints), alt, restart))
+        return True                     # as the link says when it began one
 
     # Everything else is noise for this test, but it has to exist.
     def on_command_feedback(self, text):
@@ -407,6 +408,9 @@ class Recorder:
         pass
 
     def commit_waypoints(self):
+        pass
+
+    def note_mission_sending(self, _waypoints, _default_alt):
         pass
 
     def set_count(self, _n):

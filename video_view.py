@@ -92,6 +92,7 @@ Two more decisions worth knowing:
 """
 
 import collections
+import ctypes
 import json
 import os
 import subprocess
@@ -165,6 +166,30 @@ RATES = [60, 30, 15]
 # reaching back into what already worked.
 RTSP_TIMEOUT_US = 15_000_000
 TRANSPORTS = [(AUTO, None), ("TCP", "tcp"), ("UDP", "udp")]
+# A network camera silent for this long has stopped. A read waits half a
+# minute by itself, so this is the first of them to come back with nothing;
+# the count of missed frames, one per read, took half an hour to say so. A
+# gap shorter than this can still end with the picture coming back.
+RTSP_SILENT_S = 29.0
+
+
+def _choose_udp_on_windows(udp):
+    """Pass a choice of UDP on to FFmpeg, on Windows.
+
+    Its DLL reads the environment through msvcrt, which keeps a copy of its
+    own from before this program started: what os.environ is given never
+    reaches it. TCP was asked for whichever transport was chosen. Only UDP is
+    passed on - without it FFmpeg is asked for TCP first, which is what Auto
+    and TCP have always done here.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.CDLL("msvcrt")._putenv(
+            b"OPENCV_FFMPEG_CAPTURE_OPTIONS="
+            + (b"rtsp_transport;udp" if udp else b""))
+    except (OSError, AttributeError):
+        pass
 
 
 def _windows_devices():
@@ -350,6 +375,7 @@ class _Reader(QThread):
         if self._transport:
             opts.append("rtsp_transport;%s" % self._transport)
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "|".join(opts)
+        _choose_udp_on_windows(self._transport == "udp")
         return cv2.VideoCapture(self._source, cv2.CAP_FFMPEG, params)
 
     def _why_not_open(self, cv2):
@@ -411,18 +437,24 @@ class _Reader(QThread):
             # why it defaults to none. On a device it is pointless.
             queue = collections.deque()
             misses = 0
+            network = not isinstance(self._source, int)
+            heard = time.monotonic()
             while not self._stop:
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     # A dropped frame is normal; a run of them is not.
                     misses += 1
-                    if misses > 60:
+                    if misses > 60 or (network and time.monotonic() - heard
+                                       >= RTSP_SILENT_S):
+                        if self._stop:
+                            return
                         self.failed.emit("The stream stopped sending "
                                          "pictures.")
                         return
                     self.msleep(15)
                     continue
                 misses = 0
+                heard = time.monotonic()
                 if self._mirror:
                     # Flipped here rather than on the way out: this thread
                     # already has the frame, and cv2.flip returns the
@@ -444,6 +476,15 @@ class _Reader(QThread):
                 self.frame_ready.emit(image)
         finally:
             cap.release()
+
+
+def _running(reader):
+    """Whether a reader that was let go is still at it. Finished, it may
+    have been deleted already, which its Python half finds out by asking."""
+    try:
+        return reader.isRunning()
+    except RuntimeError:
+        return False
 
 
 class _CornerGrip(QWidget):
@@ -620,6 +661,7 @@ class VideoWindow(QWidget):
         self.resize(760, 640)
 
         self._reader = None
+        self._leaving = []      # stopped, and still winding up: see shutdown
         self._frames = 0
         self._since = 0.0
         self._names = []
@@ -660,6 +702,7 @@ class VideoWindow(QWidget):
         url_row = QHBoxLayout()
         self.url_edit = QLineEdit()
         self.url_edit.setPlaceholderText("rtsp://192.168.1.10:554/cam")
+        self.url_edit.textChanged.connect(self._refresh_start)
         url_row.addWidget(self.url_edit, 1)
         self.transport_combo = QComboBox()
         for label, value in TRANSPORTS:
@@ -804,9 +847,14 @@ class VideoWindow(QWidget):
         # Resolution and frame rate belong to the device; a network camera
         # sends what it sends, and asking OpenCV to change it does nothing.
         self.refresh_btn.setVisible(not rtsp)
+        self._refresh_start()
+
+    def _refresh_start(self, _text=None):
+        """Start needs something to open; Stop, only something playing."""
         self.start_btn.setEnabled(
-            bool(self.url_edit.text().strip()) if rtsp
-            else self.device_combo.isEnabled())
+            self._reader is not None
+            or (bool(self.url_edit.text().strip()) if self._is_rtsp()
+                else self.device_combo.isEnabled()))
 
     # ---- devices ---------------------------------------------------------
 
@@ -997,11 +1045,15 @@ class VideoWindow(QWidget):
             # rather than blocking the interface waiting for it.
             if not reader.wait(1500):
                 reader.finished.connect(reader.deleteLater)
+                # Remembered until then: see shutdown.
+                self._leaving = [r for r in self._leaving if _running(r)]
+                self._leaving.append(reader)
             else:
                 reader.deleteLater()
         if self._floating is not None:
             self._floating.clear()
         self.start_btn.setText("Start")
+        self._refresh_start()
 
     def _say(self, text):
         self.status.setText(text)
@@ -1035,6 +1087,12 @@ class VideoWindow(QWidget):
                     pass
             reader.stop()
             if not reader.wait(1000):
+                reader.terminate()
+                reader.wait(500)
+        # And those _stop() gave up on, which have had their moment.
+        leaving, self._leaving = self._leaving, []
+        for reader in leaving:
+            if _running(reader):
                 reader.terminate()
                 reader.wait(500)
         floating, self._floating = self._floating, None

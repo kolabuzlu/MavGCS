@@ -49,6 +49,7 @@ class Link:
 
     MODE_RETRY_EVERY_S = MavlinkLink.MODE_RETRY_EVERY_S
     MODE_RETRY_FOR_S = MavlinkLink.MODE_RETRY_FOR_S
+    RTL_MODES = MavlinkLink.RTL_MODES
     set_mode = SET_MODE
     _send_mode = SEND
     _drive_mode_request = DRIVE

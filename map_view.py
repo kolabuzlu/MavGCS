@@ -1043,7 +1043,10 @@ function setWaypointFrame(frame) {
 function wpAltText(m) {
     var a = (m._wpAlt !== null && m._wpAlt !== undefined) ? m._wpAlt : wpDefaultAlt;
     if (a === null || a === undefined) return '';
-    return Math.round(a) + 'm' + wpFrameTag(m) + (wpIsDirty(m) ? ' *' : '');
+    // To the centimetre, which is what the aircraft keeps: 82.5 typed was
+    // flown at 82.5 and labelled 83. A whole number shows as one.
+    return Math.round(a * 100) / 100 + 'm' + wpFrameTag(m)
+        + (wpIsDirty(m) ? ' *' : '');
 }
 
 // How far above the ground a waypoint sits, once Python has worked it
@@ -1064,19 +1067,21 @@ function wpAglText(m) {
 function wpIsDirty(m) {
     return !!m._wpSent
         && m._wpSentAlt !== undefined
-        && m._wpAlt !== m._wpSentAlt;
+        && (m._wpAlt !== m._wpSentAlt
+            || (m._wpCmd || 'WAYPOINT') !== m._wpSentCmd);
 }
 
-// The altitudes that have just left for the vehicle, [[id, altitude], ...].
+// What has just left for the vehicle, [[id, altitude, type], ...].
 // Kept apart from what the markers say, which can be edited again before
 // the vehicle has answered.
-function noteMissionSending(pairs) {
+function noteMissionSending(sent) {
     var byId = {};
-    for (var i = 0; i < pairs.length; i++) { byId[pairs[i][0]] = pairs[i][1]; }
+    for (var i = 0; i < sent.length; i++) { byId[sent[i][0]] = sent[i]; }
     for (var j = 0; j < sentLayers.length; j++) {
         var m = sentLayers[j];
         if (m && m._wpId && byId[m._wpId] !== undefined) {
-            m._wpSendingAlt = byId[m._wpId];
+            m._wpSendingAlt = byId[m._wpId][1];
+            m._wpSendingCmd = byId[m._wpId][2];
         }
     }
 }
@@ -1091,6 +1096,21 @@ function markMissionSent() {
         if (m && m._wpId) {
             m._wpSentAlt = (m._wpSendingAlt !== undefined)
                 ? m._wpSendingAlt : m._wpAlt;
+            m._wpSentCmd = (m._wpSendingCmd !== undefined)
+                ? m._wpSendingCmd : (m._wpCmd || 'WAYPOINT');
+        }
+    }
+    refreshWaypointIcons();
+}
+
+// A Start Mission that never got through, with the next mission already
+// being drawn: the aircraft has none of these, so all of them say so.
+function markMissionUnsent() {
+    for (var i = 0; i < sentLayers.length; i++) {
+        var m = sentLayers[i];
+        if (m && m._wpId && m._wpSentAlt === undefined) {
+            m._wpSentAlt = null;
+            m._wpSentCmd = null;
         }
     }
     refreshWaypointIcons();
@@ -1405,7 +1425,18 @@ var esriHybridLabels = L.tileLayer(
         attribution: 'Imagery &copy; Esri',
     }
 );
-var esriWorldImageryHybrid = L.layerGroup([esriWorldImagery, esriHybridLabels]);
+// Its own copy of the imagery, not the entry above: choosing Hybrid when it
+// was chosen already made Leaflet take down every other entry's layer, and
+// with a shared one that was the picture under the labels.
+var esriHybridImagery = L.tileLayer(
+    TILE_URL + 'esri/{z}/{x}/{y}',
+    {
+        maxZoom: MAX_ZOOM,
+        errorTileUrl: TILE_ERROR_IMG,
+        attribution: 'Imagery &copy; Esri',
+    }
+);
+var esriWorldImageryHybrid = L.layerGroup([esriHybridImagery, esriHybridLabels]);
 
 // OpenTopoMap: contour lines and hillshading, drawn over the usual OSM
 // roads and place names - a hiking map rather than bare relief.
@@ -1492,15 +1523,15 @@ var TILE_RETRY_MS = 15000;
 function retryFailedTiles() {
     if (!tilesFailed) return;
     tilesFailed = false;   // set again by tileerror if they fail once more
-    [googleHybrid, osmStreets, esriWorldImagery, esriHybridLabels,
-     openTopo].forEach(function (l) {
+    [googleHybrid, osmStreets, esriWorldImagery, esriHybridImagery,
+     esriHybridLabels, openTopo].forEach(function (l) {
         // redraw() on a layer that isn't currently displayed is a no-op.
         try { l.redraw(); } catch (e) {}
     });
 }
 
-[googleHybrid, osmStreets, esriWorldImagery, esriHybridLabels,
- openTopo].forEach(function (l) {
+[googleHybrid, osmStreets, esriWorldImagery, esriHybridImagery,
+ esriHybridLabels, openTopo].forEach(function (l) {
     l.on('tileerror', function () { tilesFailed = true; });
 });
 window.addEventListener('online', retryFailedTiles);
@@ -2720,6 +2751,10 @@ map.on('click', function(e) {
 
 function setWaypointMode(enabled) {
     waypointMode = enabled;
+    // As in setFenceDrawing, and the other way round: a click means one
+    // thing, the last one asked for.
+    if (enabled && fenceDrawing) { setFenceDrawing(false); }
+    if (enabled && terrainDrawing) { setTerrainUploadState('idle', ''); }
 }
 
 function stopQueueingWaypoints() {
@@ -2770,6 +2805,44 @@ function commitWaypoints() {
     waypointMarkers = [];
     waypointLine = L.polyline([], {color: WP_DRAFT, weight: 2, dashArray: '6,6'}).addTo(map);
     allWaypointLayers.push(waypointLine);
+}
+
+// commitWaypoints taken back: a Start Mission that never got through. The
+// points are the current queue again, yellow, as [[id, altitude or null,
+// type], ...] says they were before it.
+function uncommitWaypoints(points) {
+    var byId = {};
+    for (var i = 0; i < points.length; i++) { byId[points[i][0]] = points[i]; }
+    var markers = [], line = null;
+    for (var j = 0; j < sentLayers.length; j++) {
+        var m = sentLayers[j];
+        if (!m._wpId) { line = m; continue; }
+        if (byId[m._wpId] === undefined) { continue; }
+        m._wpSent = false;
+        m._wpAlt = byId[m._wpId][1];
+        m._wpCmd = byId[m._wpId][2];
+        m._wpFrame = byId[m._wpId][3];
+        m._wpSentAlt = m._wpSentCmd = undefined;
+        m._wpSendingAlt = m._wpSendingCmd = undefined;
+        markers.push(m);
+    }
+    if (!markers.length || !line) { return; }
+    // The empty line that was waiting for the next mission.
+    map.removeLayer(waypointLine);
+    var at = allWaypointLayers.indexOf(waypointLine);
+    if (at >= 0) { allWaypointLayers.splice(at, 1); }
+    waypointLine = line;
+    waypointLine.setStyle({color: WP_DRAFT, opacity: 1});
+    // One clicked in this very moment comes after them.
+    for (var k = 0; k < waypointMarkers.length; k++) {
+        waypointLine.addLatLng(waypointMarkers[k].getLatLng());
+        waypointMarkers[k]._wpNum = markers.length + 1;
+        markers.push(waypointMarkers[k]);
+    }
+    waypointMarkers = markers;
+    sentLayers = [];
+    wpDefaultAlt = null;
+    refreshWaypointIcons();
 }
 
 function clearWaypoints() {
@@ -4139,13 +4212,24 @@ class MapView(QWebEngineView):
     def note_mission_sending(self, waypoints, default_alt):
         """The altitudes just sent, for when the vehicle accepts them."""
         self._run_js("noteMissionSending(%s);" % json.dumps(
-            [[w["id"], float(default_alt if w["alt"] is None else w["alt"])]
+            [[w["id"], float(default_alt if w["alt"] is None else w["alt"]),
+              w.get("cmd", "WAYPOINT")]
              for w in waypoints]))
 
     def set_waypoint_kind(self, wp_id, cmd, alt):
         """A waypoint's type and altitude, changed here and not on the map."""
         self._run_js("setWaypointKind(%d, %s, %s);"
                      % (int(wp_id), json.dumps(str(cmd)), float(alt)))
+
+    def mark_mission_unsent(self):
+        """A Start Mission failed, and the points stay on the map as sent."""
+        self._run_js("markMissionUnsent();")
+
+    def uncommit_waypoints(self, waypoints):
+        """A Start Mission failed: the points are only drawn again."""
+        self._run_js("uncommitWaypoints(%s);" % json.dumps(
+            [[w["id"], w["alt"], w.get("cmd", "WAYPOINT"), w.get("frame")]
+             for w in waypoints]))
 
     def mark_mission_sent(self):
         """The vehicle has accepted the mission: edited altitudes are live."""

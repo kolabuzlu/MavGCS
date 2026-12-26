@@ -320,7 +320,8 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from PySide6.QtCore import Signal, QProcess, QTimer, Qt
+from PySide6.QtCore import (Signal, QCoreApplication, QEvent, QProcess,
+                            QTimer, Qt)
 from PySide6.QtGui import (QIcon, QImage, QPainter, QPixmap, QPen, QColor,
                            QDesktopServices)
 from PySide6.QtCore import (QBuffer, QByteArray, QIODevice, QPoint, QPointF,
@@ -339,7 +340,7 @@ from PySide6.QtWidgets import (
 )
 
 from pymavlink import mavutil     # for the SYS_STATUS sensor bit names
-from mavlink_link import MavlinkLink, PLANE_MODES
+from mavlink_link import MavlinkLink, PLANE_MODES, same_param_value
 import multilink
 from artificial_horizon import ArtificialHorizon
 from map_view import MapView
@@ -843,6 +844,17 @@ class ReturnHomeEstimator:
         return self._state
 
 
+def no_position(lat, lon):
+    """Whether a reported position is no position at all.
+
+    Until it has its first one ArduPilot sends latitude 0, longitude 0 -
+    exactly - with an altitude and a heading that are real. Taken for a
+    place, it is a spot in the Atlantic: thousands of kilometres flown, the
+    map gone from the field, and the last real position forgotten.
+    """
+    return lat == 0 and lon == 0
+
+
 class FlightStats:
     """Accumulates one flight's numbers, from arming to disarming.
 
@@ -988,6 +1000,9 @@ class FlightStats:
         # Seconds of this flight that nobody recorded, because the link was
         # down. Only ever non-zero on a merged view.
         self.unrecorded_s = 0.0
+        # On a merged view, what was used over the parts that distance_m
+        # covers - None if any of them had no figure. See _efficiency_text.
+        self.recorded_mah = None
         self.suspended = False
         self._last_pos = None
         # The flown path, for the KMZ export: (unix time, lat, lon, AMSL,
@@ -1120,6 +1135,12 @@ class FlightStats:
                 m.mah_start = p.mah_start
             if p.mah_end is not None:
                 m.mah_end = p.mah_end
+        used = [None if p.mah_start is None or p.mah_end is None
+                else p.mah_end - p.mah_start for p in parts]
+        if None not in used:
+            # A counter that went backwards in any one of them spoils the
+            # sum just as it spoils the one: -1 says so.
+            m.recorded_mah = sum(used) if min(used) >= 0 else -1.0
         return m
 
     @property
@@ -1164,9 +1185,11 @@ class FlightStats:
         if not self.running:
             return
         self._alt = alt_relative
+        self.alt_max = max(self.alt_max, alt_relative)
+        if no_position(lat, lon):
+            return
         if len(self.track) < self.TRACK_MAX_POINTS:
             self.track.append((time.time(), lat, lon, self._amsl, alt_relative))
-        self.alt_max = max(self.alt_max, alt_relative)
         # Ground track, summed between fixes. More honest than integrating
         # groundspeed, which drifts whenever telemetry stutters.
         if self._last_pos is not None:
@@ -1466,6 +1489,12 @@ class FlightStats:
             # which is why it is worth having - it is the number that
             # compares one propeller, one airframe or one loading against
             # another across flights of different lengths.
+            # Over a flight with a gap in it, the pack went on emptying
+            # while nobody measured the distance: only what was used while
+            # it was being measured can be divided by it.
+            if self.unrecorded_s > 0:
+                consumed = (-1.0 if self.recorded_mah is None
+                            else self.recorded_mah)
             out.append(("Efficiency", self._efficiency_text(consumed)))
         return out
 
@@ -2169,7 +2198,8 @@ class ParametersDialog(QDialog):
             return
         if ptype in PARAM_INT_TYPES:
             value = float(int(round(value)))
-        changed = abs(value - original) > 1e-9
+        changed = (abs(value - original) > 1e-9
+                   and not same_param_value(value, original))
         if changed:
             self._edits[name] = value
         else:
@@ -2189,11 +2219,15 @@ class ParametersDialog(QDialog):
         self._loading = was
 
     def _mark_row(self, row, edited):
+        # A colour is a change to the cell as Qt sees it, and was read back
+        # as another edit of the value in it.
+        was, self._loading = self._loading, True
         for col in range(self.table.columnCount()):
             cell = self.table.item(row, col)
             if cell is not None:
                 cell.setForeground(self.EDITED_BRUSH if edited
                                    else self.table.palette().text())
+        self._loading = was
 
     def _refresh_write_button(self):
         n = len(self._edits)
@@ -2248,7 +2282,8 @@ class ParametersDialog(QDialog):
                 if cell is not None:
                     self._set_cell(cell, format_param_value(got, ptype), got)
                 self._mark_row(row, False)
-            if abs(got - wanted) > 1e-6:
+            if (abs(got - wanted) > 1e-6
+                    and not same_param_value(got, wanted)):
                 clamped += 1
             else:
                 took += 1
@@ -3908,6 +3943,14 @@ class ConnectionPanel(QGroupBox):
 
         self._refresh_serial_ports()
         self._on_protocol_changed(self.protocol_combo.currentText())
+        if self.protocol_combo.currentText() == "Serial":
+            # A port and speed given on the command line.
+            for i in range(self.serial_port_combo.count()):
+                device = self.serial_port_combo.itemData(i)
+                if device and device.lower() == default_host.lower():
+                    self.serial_port_combo.setCurrentIndex(i)
+            if default_port in self.BAUD_RATES:
+                self.baud_combo.setCurrentText(default_port)
 
     def _refresh_serial_ports(self):
         self.serial_port_combo.clear()
@@ -4142,6 +4185,12 @@ class MessagesPanel(QGroupBox):
             "background-attachment: fixed;"
         )
         layout.addWidget(self.text_edit)
+        self._scrolled_back = False
+        bar = self.text_edit.verticalScrollBar()
+        bar.actionTriggered.connect(self._on_reader_scroll)
+        bar.valueChanged.connect(self._on_scrolled)
+        # The end can come up to the reader too, in a window made larger.
+        bar.rangeChanged.connect(self._on_range)
 
         # This sits beside the connection and mission panels. Its height is
         # deliberately NOT its own business: an explicit ceiling left it
@@ -4163,11 +4212,34 @@ class MessagesPanel(QGroupBox):
     # slack, because the scrollbar rarely sits exactly on maximum().
     FOLLOW_SLACK_PX = 4
 
+    def _on_reader_scroll(self, _action):
+        """Notes a scroll back. The bar counts lines, not pixels, and one
+        notch of the wheel is three of them: inside the slack, which a
+        window made a little shorter needs, so the next message undid it.
+
+        Only the wheel, the keys and the bar itself come through here. The
+        value also moves on its own when the text wraps anew, and taken for
+        a scroll back that stopped the log with nobody touching it."""
+        bar = self.text_edit.verticalScrollBar()
+        self._scrolled_back = bar.sliderPosition() < bar.maximum()
+
+    def _on_scrolled(self, value):
+        """At the end again, however it got there."""
+        if value >= self.text_edit.verticalScrollBar().maximum():
+            self._scrolled_back = False
+
+    def _on_range(self, _low, _high):
+        self._on_scrolled(self.text_edit.verticalScrollBar().value())
+
     def add_message(self, text, severity):
         scrollbar = self.text_edit.verticalScrollBar()
         # Decide BEFORE appending. Afterwards maximum() has already grown by
         # the new line, so "were we at the bottom?" can no longer be asked.
-        following = scrollbar.value() >= scrollbar.maximum() - self.FOLLOW_SLACK_PX
+        # At the end is following, however it came to be there.
+        back = (self._scrolled_back
+                and scrollbar.value() < scrollbar.maximum())
+        following = (not back and scrollbar.value()
+                     >= scrollbar.maximum() - self.FOLLOW_SLACK_PX)
 
         color = self.SEVERITY_COLORS.get(severity, "#cfd2d6")
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -4182,6 +4254,7 @@ class MessagesPanel(QGroupBox):
         # and made selecting text to copy impossible.
         if following:
             scrollbar.setValue(scrollbar.maximum())
+        self._scrolled_back = back      # the message moving it is not a scroll
 
 
 class SensorHealthPanel(QGroupBox):
@@ -4619,6 +4692,8 @@ class MainWindow(QMainWindow):
         self._flight_start = None
         # Accumulates the numbers reported after landing.
         self._flight_stats = FlightStats()
+        # The one whose summary is on the screen, if any.
+        self._stats_on_show = None
         # Can it still get home on what is left in the pack?
         self._return_home = ReturnHomeEstimator()
         # SYS_STATUS's own remaining-percent figure, shown beneath the
@@ -4689,6 +4764,11 @@ class MainWindow(QMainWindow):
         # Which waypoint the aircraft is flying to, as a waypoint id. -1 is
         # none: not in AUTO, mission done, or nothing uploaded by us.
         self._active_wp_id = -1
+        # What the aircraft last said it is flying to, or would go back to.
+        self._mission_seq = 0
+        # The queue as it was before Start Mission, until the aircraft has
+        # it: see on_mission_start_failed.
+        self._start_undo = None
         self._mission_default_alt = None
         # What the next mission's altitudes will be measured from, offered
         # as the answer already filled in. Relative to home is where this
@@ -5095,6 +5175,8 @@ class MainWindow(QMainWindow):
         # The terrain radar is told here and not in on_position, which the
         # same message reaches first: there the course was still the one
         # before, and in a turn the Live AGL slice trailed behind.
+        if self._last_lat is None:
+            return                      # no position yet to look around
         self.terrain_worker.update_telemetry(
             self._last_lat, self._last_lon, self._last_heading,
             self._last_groundspeed, course_deg if course_deg >= 0.0 else None)
@@ -5355,7 +5437,9 @@ class MainWindow(QMainWindow):
         # So the ground height can be looked up locally if the aircraft
         # turns out not to know its own. The worker decides how often it
         # is worth actually sampling.
-        self.vehicle_terrain_worker.set_position(lat, lon)
+        placed = not no_position(lat, lon)
+        if placed:
+            self.vehicle_terrain_worker.set_position(lat, lon)
         self.horizon.set_heading(heading)
         self.horizon.set_position(lat, lon)
         self._flight_stats.on_position(lat, lon, alt)
@@ -5365,12 +5449,14 @@ class MainWindow(QMainWindow):
         if self.view_stack.currentIndex() == 1:
             self._push_fpv_position()
         self._last_alt = alt
-        self._last_lat = lat
-        self._last_lon = lon
-        self._record_agl_history(lat, lon)
+        if placed:
+            self._last_lat = lat
+            self._last_lon = lon
+            self._record_agl_history(lat, lon)
         self.guided_panel.set_last_alt(alt)
         self.telemetry.set_value("altitude", f"{alt:.2f}")
-        self.map_view.update_position(lat, lon, heading)
+        if placed:
+            self.map_view.update_position(lat, lon, heading)
         self._last_heading = heading    # for on_ground_track, which is next
         self.map_view.update_terrain_reference(
             self._last_amsl_alt, self._last_groundspeed, self._last_climb
@@ -6112,6 +6198,7 @@ class MainWindow(QMainWindow):
             self.mode_panel.set_active_mode(status_dict["mode"])
             self._mode = status_dict["mode"]
             self._push_eta()
+            self._mark_active_waypoint()
         if "armed" in status_dict:
             armed = status_dict["armed"] == "YES"
             self._armed = armed
@@ -6121,6 +6208,10 @@ class MainWindow(QMainWindow):
             if armed:
                 self.arm_panel.set_prearm_reason("")
                 if not self._flight_stats.running:
+                    if self._flight_stats is self._stats_on_show:
+                        # Its summary is still open, for its track to be
+                        # saved from: the new flight gets a record of its own.
+                        self._fresh_flight_stats()
                     # Same test the flight timer uses: if this link never saw
                     # the vehicle disarmed, we joined a flight already under
                     # way and the figures cover only part of it.
@@ -6329,11 +6420,21 @@ class MainWindow(QMainWindow):
             # are left alone: a bench test between sorties should not
             # silently discard them.
             return
-        FlightSummaryDialog(self._flight_stats, earlier, self,
-                            home=self._home_pos).exec()
         # Offered once. Keeping them would let them resurface against an
-        # unrelated flight later in the session.
+        # unrelated flight later in the session. Before the summary rather
+        # than after it: a flight begun while it is open may have been cut
+        # short by the link, and that part is not this flight's to forget.
         self._suspended_flights = []
+        before, self._stats_on_show = self._stats_on_show, self._flight_stats
+        try:
+            FlightSummaryDialog(self._flight_stats, earlier, self,
+                                home=self._home_pos).exec()
+        finally:
+            self._stats_on_show = before
+
+    def _fresh_flight_stats(self):
+        self._flight_stats = FlightStats()
+        self._flight_stats.trim_throttle = self._trim_throttle
 
     def on_status_text(self, text, severity):
         """Surface the reason the vehicle won't arm.
@@ -6585,6 +6686,9 @@ class MainWindow(QMainWindow):
         else:
             # It is still reporting, just with nothing behind the figure.
             self._show_borrowed_terrain()
+            # Nor a height above it, for the 3D view: height above home is
+            # the fallback, not the last one it had.
+            self._last_agl = None
 
     def on_own_terrain(self, lat, lon, elev):
         """Ground height from our own terrain data."""
@@ -6801,8 +6905,14 @@ class MainWindow(QMainWindow):
         outside it - item 0 itself, or a mission we did not upload - marks
         nothing rather than guessing.
         """
-        index = int(seq) - 1
-        if 0 <= index < len(self._sent_mission):
+        self._mission_seq = int(seq)
+        self._mark_active_waypoint()
+
+    def _mark_active_waypoint(self):
+        """Flying to it means in AUTO: in RTL, LOITER or MANUAL the aircraft
+        goes on naming the waypoint it would go back to."""
+        index = self._mission_seq - 1
+        if self._mode == "AUTO" and 0 <= index < len(self._sent_mission):
             wp_id = int(self._sent_mission[index]["id"])
         else:
             wp_id = -1
@@ -6888,7 +6998,7 @@ class MainWindow(QMainWindow):
                 wp["alt"] = float(alt)
                 which = "queued" if wp in self._waypoint_queue else "sent"
                 self.on_command_feedback(
-                    f"Waypoint altitude set to {float(alt):.0f} m"
+                    f"Waypoint altitude set to {round(float(alt), 2):.10g} m"
                     + (" - press Update to send it" if which == "sent" else "")
                 )
                 break
@@ -6931,6 +7041,7 @@ class MainWindow(QMainWindow):
         )
         if not ok:
             return
+        drawn = [dict(wp) for wp in self._waypoint_queue]
         # One frame for the whole mission: every point in the batch is
         # measured from the same thing, which is the question the dialog
         # asked.
@@ -6957,21 +7068,33 @@ class MainWindow(QMainWindow):
             # and circling at that flies into it. The mission's altitude,
             # like any point that was given none of its own.
             last["alt"] = None
-            self.map_view.set_waypoint_kind(last["id"], "LOITER", alt)
         started = link.upload_and_start_mission(
             [(w["lat"], w["lon"], w["alt"], w.get("cmd", "WAYPOINT"),
               w.get("frame", "RELATIVE"))
              for w in self._waypoint_queue], alt
         )
+        # Remembered for the next mission, the way the altitude is: a pilot
+        # flying a terrain survey plans several in a row.
+        self._mission_frame = frame
+        self._mission_end = end
+        if not started:
+            # Refused before anything was sent, and the link has said why.
+            # The mission is still only drawn, so it stays in the queue as
+            # it was, and Start Mission with it.
+            for wp, was in zip(self._waypoint_queue, drawn):
+                wp.clear()
+                wp.update(was)
+            return
         # Pin down what each point was actually sent with, so the record on
         # the map can't drift when a later mission uses a different default.
         for wp in self._waypoint_queue:
             if wp["alt"] is None:
                 wp["alt"] = float(alt)
-        # Remembered for the next mission, the way the altitude is: a pilot
-        # flying a terrain survey plans several in a row.
-        self._mission_frame = frame
-        self._mission_end = end
+        if end == "LOITER":
+            # The map has to know: it said Waypoint - or LAND, at 0 m - and
+            # Apply sent that back, so a height changed there and an Update
+            # took the loiter out of the mission.
+            self.map_view.set_waypoint_kind(last["id"], "LOITER", last["alt"])
         self.map_view.set_waypoint_frame(frame)
         # Said after the upload line rather than before it, so the log
         # reads in the order things happened. Relative says nothing: it is
@@ -6998,6 +7121,9 @@ class MainWindow(QMainWindow):
                 "%.0f m, so the mission no longer lands." % alt)
         # Keep the batch: its altitudes stay editable, and Update re-sends it.
         self._sent_mission = list(self._waypoint_queue)
+        self._start_undo = (self._mission_default_alt,
+                            [(was, dict(wp)) for was, wp
+                             in zip(drawn, self._waypoint_queue)])
         self._mission_default_alt = alt
         self.map_view.set_waypoint_default_alt(alt)
         # Every point that was flying the default now has a number, and
@@ -7014,15 +7140,49 @@ class MainWindow(QMainWindow):
         # sent - only remove them when the user explicitly clicks Clear.
         self._waypoint_queue = []
         self.map_view.commit_waypoints()
-        if started:
-            self.map_view.note_mission_sending(self._sent_mission, alt)
+        self.map_view.note_mission_sending(self._sent_mission, alt)
         self.waypoint_panel.set_count(0)
 
     def on_mission_uploaded(self):
         """The vehicle accepted the mission, so the map can stop flagging
         edited altitudes as unsent. Driven by the acknowledgement rather
         than by pressing send, so a failed upload stays flagged."""
+        self._start_undo = None
         self.map_view.mark_mission_sent()
+
+    def on_mission_start_failed(self):
+        """Start Mission came to nothing: no answer, or the aircraft would
+        not have it.
+
+        The mission goes back to being one that is only drawn - in the
+        queue, with Start Mission to press again, which is what the message
+        says to do. It used to stay drawn as sent, with the button grey. The
+        altitude, what it is measured from and the ending, which Start's
+        dialog had filled in, come out again, so that it asks for them
+        afresh. A point edited on the map since stays as it was left: half
+        of a landing put back made a waypoint at 0 m of it.
+        """
+        undo, self._start_undo = self._start_undo, None
+        if not undo or not self._sent_mission:
+            return                      # cleared in the meantime
+        if self._waypoint_queue:
+            # The next mission is being drawn already, and there is one
+            # queue. It keeps its place on the map, marked as not sent;
+            # Update sends it.
+            self.map_view.mark_mission_unsent()
+            return
+        self._mission_default_alt, points = undo
+        for wp, (was, filled) in zip(self._sent_mission, points):
+            if all(wp.get(key) == filled.get(key) for key in ("alt", "cmd")):
+                wp.clear()
+                wp.update(was)
+        self._waypoint_queue, self._sent_mission = self._sent_mission, []
+        self.map_view.uncommit_waypoints(self._waypoint_queue)
+        self.waypoint_panel.set_count(len(self._waypoint_queue))
+        self.waypoint_panel.set_can_update(False)
+        self._mark_active_waypoint()
+        self._recheck_waypoint_terrain()
+        self._recheck_fence_containment()
 
     def on_update_mission(self):
         """Re-send the mission that is already on the vehicle, with whatever
@@ -7072,8 +7232,12 @@ class MainWindow(QMainWindow):
         # A new connection is a new flight: start with a clean trail rather
         # than drawing this one on top of the last one's.
         self.map_view.clear_trail()
-        # Home belongs to the vehicle we were talking to, not the next one.
+        # Home belongs to the vehicle we were talking to, not the next one,
+        # and so do its height and the clearances measured from it.
         self.map_view.clear_home()
+        self._home_alt_amsl = None
+        self._recheck_waypoint_terrain()
+        self._last_agl = None
         att, pos, full = TelemetryRatesDialog.current()
         self.link = MavlinkLink(connection_string, attitude_hz=att,
                                 position_hz=pos, full_telemetry=full)
@@ -7089,9 +7253,8 @@ class MainWindow(QMainWindow):
         self.link.turn_rate_update.connect(self.on_turn_rate)
         self.link.home_bearing_update.connect(self.on_home_bearing)
         self.link.home_position_update.connect(self.on_home_position)
-        self.link.elevator_update.connect(self._flight_stats.on_elevator)
-        self.link.pitch_integrator_update.connect(
-            self._flight_stats.on_pitch_integrator)
+        self.link.elevator_update.connect(self._on_elevator)
+        self.link.pitch_integrator_update.connect(self._on_pitch_integrator)
         self.link.trim_throttle_update.connect(self._on_trim_throttle)
         self.link.elevator_status.connect(self._on_elevator_status)
         self.link.vfr_update.connect(self.on_vfr)
@@ -7101,6 +7264,7 @@ class MainWindow(QMainWindow):
         self.link.wind_update.connect(self.on_wind)
         self.link.status_update.connect(self.on_status)
         self.link.mission_uploaded.connect(self.on_mission_uploaded)
+        self.link.mission_start_failed.connect(self.on_mission_start_failed)
         self.link.connection_status.connect(self.on_connection_status)
         self.link.command_feedback.connect(self.on_command_feedback)
         self.link.mode_pending.connect(self.mode_panel.set_pending_mode)
@@ -7177,6 +7341,13 @@ class MainWindow(QMainWindow):
     def on_disconnect_requested(self):
         if self.link is not None:
             self.link.stop()
+            # What it had already sent is delivered now, before everything
+            # below is cleared: delivered after, a heartbeat put ARMED and
+            # the running clock back up with nothing connected.
+            for receiver in (self, self.mode_panel, self.sensor_panel,
+                             self.map_view, self.messages_panel):
+                QCoreApplication.sendPostedEvents(
+                    receiver, QEvent.Type.MetaCall.value)
             self.link = None
         self.connection_panel.set_connected(False)
         self._clear_link_line()
@@ -7209,6 +7380,14 @@ class MainWindow(QMainWindow):
         terrain_provider.set_cache_limit(terrain_mb * 1024 * 1024)
         self.map_view.show_cache_limits(map_mb, terrain_mb)
         self._push_tile_cache_stats()
+
+    # By way of the window, not straight to the flight's own record: that is
+    # replaced when the link drops, and the readings went on to the old one.
+    def _on_elevator(self, offset_us, fraction):
+        self._flight_stats.on_elevator(offset_us, fraction)
+
+    def _on_pitch_integrator(self, value):
+        self._flight_stats.on_pitch_integrator(value)
 
     def _on_trim_throttle(self, value):
         """The cruise power this airframe was trimmed for.
@@ -7345,8 +7524,7 @@ class MainWindow(QMainWindow):
         if self._flight_stats.running:
             self._flight_stats.suspend()
             self._suspended_flights.append(self._flight_stats)
-            self._flight_stats = FlightStats()
-            self._flight_stats.trim_throttle = self._trim_throttle
+            self._fresh_flight_stats()
             # Anything too old to be part of a current flight is just memory.
             cutoff = time.monotonic() - FlightStats.MERGE_WINDOW_S
             self._suspended_flights = [
@@ -7363,6 +7541,7 @@ class MainWindow(QMainWindow):
         # a leg being flown that we know of, and a blue waypoint left on
         # the map would keep saying there is.
         self._active_wp_id = -1
+        self._mission_seq = 0
         self.map_view.set_active_waypoint(-1)
         self.map_view.set_eta("")
         self.arm_panel.set_prearm_reason("")

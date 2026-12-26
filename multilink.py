@@ -176,6 +176,24 @@ def link_line_html(links, max_chars=None, manual=False) -> str:
 # ----------------------------------------------------------------------
 # Health: is a link carrying the aircraft, and how well.
 
+def sender_and_sequence(msg):
+    """((system, component), sequence number, whether it was checked).
+
+    A type pymavlink has no definition for - AIRSPEED, which ArduPlane 4.7
+    sends once a second - is handed over with no sender and number 0,
+    though both are in the frame like any other's. Left at that, the number
+    it used up was counted as a frame lost on a link that lost nothing.
+    Nor can its checksum be tested, so it may not be a frame at all: see
+    SequenceCounter.count.
+    """
+    if type(msg).__name__ == "MAVLink_unknown":
+        raw = msg.get_msgbuf()
+        if raw[0] == 0xFD:                      # MAVLink 2
+            return (raw[5], raw[6]), raw[4], False
+        return (raw[3], raw[4]), raw[2], False
+    return (msg.get_srcSystem(), msg.get_srcComponent()), msg.get_seq(), True
+
+
 class SequenceCounter:
     """Frames missing from one link, counted per sender.
 
@@ -215,8 +233,14 @@ class SequenceCounter:
         self.heard_at = {}
         self.lost = 0
 
-    def count(self, key, seq, now=None):
+    def count(self, key, seq, now=None, checked=True):
         if key == self.RADIO:
+            return
+        if not checked and (key not in self.last
+                            or seq != (self.last[key] + 1) % 256):
+            # Of a type nobody here can check: believed only where it is
+            # exactly the frame that was due. Anything else may be noise
+            # that happened to look like one.
             return
         # When this sender was last heard at all - late frames and
         # duplicates included. Timed from the last frame that moved the
@@ -277,9 +301,10 @@ class LinkHealth:
         self._window = deque()
         self._offsets = deque()
 
-    def on_frame(self, now, key, seq, from_vehicle, boot_ms=None):
+    def on_frame(self, now, key, seq, from_vehicle, boot_ms=None,
+                 checked=True):
         """One frame arrived on this link."""
-        self.seq.count(key, seq, now)
+        self.seq.count(key, seq, now, checked)
         if not from_vehicle:
             return
         self.received += 1

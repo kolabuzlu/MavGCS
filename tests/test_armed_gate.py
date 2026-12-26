@@ -85,8 +85,9 @@ class Link:
         random.seed(7)
         self._send_lock = threading.Lock()
         self._want_elevator = True
-        self._was_armed = armed
+        self._was_armed = self._heard_armed = armed
         self._elevator_ch = None
+        self._elevator_mixed = False
         self._elevator_min = self._elevator_max = self._elevator_trim = None
         self._elevator_reversed = False
         self._elevator_half_us = 400.0
@@ -205,7 +206,7 @@ note("written exactly once - no echo loop", len(writes) == 1,
 
 print("")
 print("then it arms mid-session")
-ground._was_armed = True
+ground._was_armed = ground._heard_armed = True
 before = len(ground.sent)
 passes(ground, 5)
 note("goes quiet", len(ground.sent) == before,

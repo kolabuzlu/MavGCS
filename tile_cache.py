@@ -215,6 +215,7 @@ class TileCacheServer:
         # 0 means "No Cache": serve what's already saved, save nothing new.
         self.size_limit_bytes = 0
         self._lock = threading.Lock()
+        self._trimming = threading.Lock()
         self._bytes = 0
         self._count = 0
         self._scanned = False
@@ -226,7 +227,7 @@ class TileCacheServer:
     def set_size_limit(self, limit_bytes: int):
         self.size_limit_bytes = max(0, int(limit_bytes))
         if self.caching_enabled:
-            self._enforce_limit()
+            self._enforce_limit(wait=True)
 
     def _scan_existing(self):
         """Total up what's already on disk. Done once, off the GUI thread -
@@ -256,7 +257,7 @@ class TileCacheServer:
         with self._lock:
             self._bytes = self._count = 0
 
-    def _enforce_limit(self):
+    def _enforce_limit(self, wait=False):
         """
         Trim the cache back under its limit, oldest tile first.
 
@@ -264,9 +265,26 @@ class TileCacheServer:
         cache sitting exactly at the boundary doesn't re-scan on every
         single tile that follows.
         """
+        # One at a time. Tiles arrive several at once, and each that found the
+        # cache over its limit cleared out the same oldest tenth for itself:
+        # together they took up to four tenths of the saved map. A new limit
+        # does wait, if it is a smaller one: the clean-up running may have
+        # been given the old one.
+        if not self._over_limit():
+            return
+        if not self._trimming.acquire(blocking=wait):
+            return
+        try:
+            self._trim()
+        finally:
+            self._trimming.release()
+
+    def _over_limit(self):
         with self._lock:
-            over = self._bytes > self.size_limit_bytes > 0
-        if not over:
+            return self._bytes > self.size_limit_bytes > 0
+
+    def _trim(self):
+        if not self._over_limit():
             return
         try:
             entries = []

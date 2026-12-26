@@ -25,6 +25,7 @@ import time
 import math
 import queue
 import re
+import struct
 import threading
 from PySide6.QtCore import QThread, Signal
 from pymavlink import mavutil
@@ -148,6 +149,20 @@ PLANE_MODES = {
     "QAUTOTUNE": 22,
     "QACRO": 23,
 }
+
+
+def same_param_value(a, b):
+    """Whether two values are one and the same to the aircraft, which holds
+    and sends 32-bit numbers: 0.35 typed is 0.3499999940395355 there.
+
+    Two different whole numbers are different, though: past 24 bits they can
+    round to the same one, and then a bit of a mask really was lost."""
+    if a != b and float(a).is_integer() and float(b).is_integer():
+        return False
+    try:
+        return struct.pack("<f", a) == struct.pack("<f", b)
+    except (OverflowError, struct.error):
+        return a == b
 
 
 def _is_vehicle_heartbeat(msg):
@@ -323,6 +338,7 @@ class MavlinkLink(QThread):
     # showing edited altitudes as pending. Deliberately driven by the
     # vehicle's acknowledgement rather than by us pressing send.
     mission_uploaded = Signal()
+    mission_start_failed = Signal()     # a Start Mission that came to nothing
     # STATUSTEXT from the vehicle: message text, MAV_SEVERITY (0-7)
     status_text_update = Signal(str, int)
 
@@ -639,6 +655,7 @@ class MavlinkLink(QThread):
         self._pid_mask_wanted = None
         self._pid_mask_sent_at = 0.0
         self._elevator_ch = None            # 1-based servo output
+        self._elevator_mixed = False        # elevons or a V-tail instead
         self._elevator_half_us = 400.0      # (MAX-MIN)/2, refined on arrival
         self._elevator_min = None
         self._elevator_max = None
@@ -673,16 +690,29 @@ class MavlinkLink(QThread):
         # Arming is when ArduPilot sets home, so an arm is the cue to ask
         # again rather than trust that the announcement reached us.
         self._was_armed = False
+        # What the aircraft's own heartbeats say, the one that made the
+        # connection included - for _set_pid_mask. _was_armed is behind it
+        # by a heartbeat on connecting: the moments above are transitions.
+        self._heard_armed = False
+        # The aircraft's clock, which only a restart sets back.
+        self._boot_ms = None
+        # Whether the window was last told CONNECTED. See _tell_carried.
+        self._said_connected = False
         self._home_lon = None
         self._last_amsl_alt_m = None  # from GLOBAL_POSITION_INT.alt (AMSL)
         self._gps_fix_type = None  # from GPS_RAW_INT.fix_type, used by the EKF status color
         self._clear_mission_deadline = None  # time.time() deadline for clear_mission()'s deferred send
+        self._clear_answer_by = None   # and for the aircraft's answer to it
+        self._clear_refused = False    # which may have been a refusal
+        # Long messages still arriving: see _gather_text.
+        self._texts = {}
 
         # Multi-waypoint mission upload state machine (see
         # upload_and_start_mission() and the MISSION_* handlers in run()).
         self._mission_pending = None   # list of (lat, lon, alt) once upload starts
         self._mission_deadline = None  # give up if the vehicle stops responding
         self._mission_restart = True   # False when updating a mission in flight
+        self._rtl_over_start = False   # see RTL_MODES
         self._mission_state = None     # None | 'awaiting_clear_ack' | 'uploading'
         # Which list the vehicle is being sent: the flight plan or the
         # fence. They share this one state machine and the same protocol,
@@ -705,6 +735,9 @@ class MavlinkLink(QThread):
         self._fence_enforce_needed = False
         self._fence_enforce_tries = 0
         self._fence_enforce_next = 0.0
+        # Until when FENCE_ENABLE coming back as 1 is the answer to our own
+        # asking. Gone the moment the fence is switched off again.
+        self._fence_asked_until = None
         # The polygon was added to FENCE_TYPE while the fence was on, by
         # whatever hand, and nothing has made the aircraft take it in since.
         self._fence_polygon_late = False
@@ -713,6 +746,12 @@ class MavlinkLink(QThread):
         self.fence_wiped = False
         # Whether the last item of the upload in progress has gone out.
         self._mission_all_sent = False
+        # Answers still owed to a Change Altitude pressed during it, and
+        # until when to wait to see whose answer the last one was.
+        self._alt_acks_due = 0
+        self._late_items = None
+        self._late_until = 0.0
+        self._mission_item_sent = False
         # The positions of the mission the aircraft last accepted, while its
         # place in that one still means something. See keep_place.
         self._mission_aboard = None
@@ -832,7 +871,23 @@ class MavlinkLink(QThread):
             hb = None
             deadline = time.time() + 30
             while self._running and time.time() < deadline:
-                hb = self.master.recv_match(type="HEARTBEAT", blocking=True, timeout=1)
+                try:
+                    hb = self.master.recv_match(
+                        type="HEARTBEAT", blocking=True, timeout=1)
+                except OSError as e:
+                    # As in the loop below: a bridge that is not listening
+                    # yet, which is what this is waiting for. The heartbeat
+                    # is repeated, since the one before bounced.
+                    if not (getattr(e, "winerror", None) == 10054
+                            and isinstance(self.master, mavutil.mavudp)):
+                        raise
+                    hb = None
+                    time.sleep(0.5)
+                    with self._send_lock:
+                        self.master.mav.heartbeat_send(
+                            mavutil.mavlink.MAV_TYPE_GCS,
+                            mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+                    continue
                 # Only a real flight controller can be the vehicle. Our own
                 # heartbeat comes back off SITL/MAVProxy, another GCS may
                 # share the port, and a real airframe has companions,
@@ -859,6 +914,11 @@ class MavlinkLink(QThread):
             self.master.target_component = hb.get_srcComponent()
             self._vehicle_heard = True
             self._vehicle_hb_at = time.time()
+            # Before anything is asked: connected to in the air, it is armed
+            # already, and the balance check's one write is for the ground.
+            self._heard_armed = bool(
+                hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+            self._said_connected = True
             self.connection_status.emit(
                 True,
                 f"Connected (sysid={self.master.target_system}, "
@@ -933,6 +993,9 @@ class MavlinkLink(QThread):
             self._ask_limits_again(now)
             # A terrain upload, if one is running or was asked for.
             self._drive_terrain_upload(now)
+            # A long message whose last piece never came.
+            if self._texts:
+                self._say_unfinished_texts(now)
 
             if self._ftp is not None:
                 self._drive_param_ftp(now)
@@ -950,7 +1013,7 @@ class MavlinkLink(QThread):
                             missing.append("GCS_PID_MASK")
                         elif self._pid_mask_wanted is not None:
                             missing.append("the GCS_PID_MASK write")
-                        if missing:
+                        if missing and not self._no_elevator():
                             self.elevator_status.emit(
                                 "no answer from the aircraft for %s - too "
                                 "much of the link is being lost"
@@ -969,6 +1032,7 @@ class MavlinkLink(QThread):
                 and now >= self._mission_deadline
             ):
                 was_fence = self._mission_kind == "fence"
+                restart = self._mission_restart
                 self._mission_state = None
                 self._mission_pending = None
                 self._mission_deadline = None
@@ -990,8 +1054,11 @@ class MavlinkLink(QThread):
                 else:
                     self.command_feedback.emit(
                         "Mission upload timed out - no reply from the vehicle. "
-                        "Try Start Mission again."
+                        + ("Try Start Mission again." if restart
+                           else "Press Update again.")
                     )
+                    if restart:
+                        self.mission_start_failed.emit()
 
             # Halfway through the wait with still no answer: ask once more
             # before falling back to the lossy path.
@@ -1048,9 +1115,21 @@ class MavlinkLink(QThread):
                             self.master.target_system,
                             self.master.target_component,
                         )
-                    self.command_feedback.emit("Cleared onboard mission")
+                    # Said to be cleared when the aircraft says so: see
+                    # MISSION_ACK. The clear can be lost, and is refused if
+                    # the LOITER before it was.
+                    self._clear_refused = False
+                    self._clear_answer_by = now + self.CLEAR_ANSWER_S
                 except Exception as e:
                     self.command_feedback.emit(f"Failed to clear mission: {e}")
+
+            if self._clear_answer_by is not None and now >= self._clear_answer_by:
+                self._clear_answer_by = None
+                self.command_feedback.emit(
+                    "The aircraft did not clear its mission - it still has "
+                    "it. Hold Clear again." if self._clear_refused else
+                    "No answer to the clear - the aircraft may still have "
+                    "its mission. Hold Clear again.")
 
             if self._multi:
                 # Every link is read by its own thread into one queue;
@@ -1102,10 +1181,12 @@ class MavlinkLink(QThread):
                     continue
 
             if mtype == "ATTITUDE":
+                self._note_boot_clock(msg)
                 self.attitude_update.emit(msg.roll, msg.pitch, msg.yaw)
-                self.turn_rate_update.emit(math.degrees(msg.yawspeed))
+                self.turn_rate_update.emit(math.degrees(self._heading_rate(msg)))
 
             elif mtype == "GLOBAL_POSITION_INT":
+                self._note_boot_clock(msg)
                 lat = msg.lat / 1e7
                 lon = msg.lon / 1e7
                 alt = msg.relative_alt / 1000.0
@@ -1132,7 +1213,9 @@ class MavlinkLink(QThread):
                           if groundspeed >= 1.0 else -1.0)
                 self.ground_track_update.emit(course, groundspeed)
 
-                if self._home_lat is not None:
+                # Exactly 0, 0 is ArduPilot without a position, not a place to
+                # measure from: home came out thousands of kilometres away.
+                if self._home_lat is not None and (msg.lat or msg.lon):
                     dist_home = self._haversine_m(lat, lon, self._home_lat, self._home_lon)
                     self.status_update.emit({"dist_home": f"{dist_home:.2f}"})
                     self.home_distance_update.emit(dist_home)
@@ -1153,6 +1236,15 @@ class MavlinkLink(QThread):
                 # are not uploading is somebody else's business. Older
                 # firmware may omit the field, in which case it means the
                 # flight plan.
+                if ((self._clear_answer_by is not None
+                     or self._clear_mission_deadline is not None)
+                        and getattr(msg, "mission_type", 0) == 0
+                        and (self._mission_state is None
+                             or self._mission_kind == "fence")):
+                    # The answer to Clear (clear_mission), a fence on its way
+                    # by now or not.
+                    self._on_clear_answer(msg.type)
+                    continue
                 if (self._mission_state is not None
                         and getattr(msg, "mission_type", 0)
                         != self.MISSION_TYPES[self._mission_kind]):
@@ -1187,6 +1279,23 @@ class MavlinkLink(QThread):
                         # been given that yet. Change Altitude draws the
                         # same message, and taken as the end it started AUTO
                         # on the few waypoints that had arrived.
+                        self._alt_ack_came()
+                        continue
+                    if (msg.type == mavutil.mavlink.MAV_MISSION_ERROR
+                            and self._mission_kind == "mission"
+                            and not self._mission_item_sent
+                            and time.time() < self._late_until):
+                        # Of this mission it has not been sent an item yet:
+                        # this is about the last of the one before, sent
+                        # twice (see MISSION_REQUEST), or about the clear.
+                        continue
+                    if (msg.type
+                            == mavutil.mavlink.MAV_MISSION_INVALID_SEQUENCE):
+                        # An item it already had: slow to answer, it was
+                        # asked for twice and so sent twice. The aircraft
+                        # drops the spare, says this, and goes on asking for
+                        # the rest - taken as the end, the rest never came.
+                        # If nothing more does come, the time-out ends it.
                         continue
                     if (msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED
                             and self._mission_kind == "fence"):
@@ -1197,28 +1306,41 @@ class MavlinkLink(QThread):
                             f"Fence uploaded ({len(pending)} corners)")
                         self.fence_uploaded.emit()
                     elif msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED:
+                        if self._alt_ack_came():
+                            # Change Altitude, pressed during this upload,
+                            # draws the very same answer. If it is that one
+                            # the last item never arrived, and is asked for
+                            # again in a moment: see MISSION_REQUEST.
+                            self._late_items = pending
+                            self._late_until = time.time() + self.LATE_ITEMS_S
                         n_real_waypoints = len(pending) - 1  # exclude home placeholder
                         self._mission_aboard = [(p[0], p[1]) for p in pending]
                         self.mission_uploaded.emit()
                         if self._mission_restart:
-                            self.command_feedback.emit(
-                                f"Mission uploaded ({n_real_waypoints} waypoints) - starting AUTO"
-                            )
+                            # One lock from the look to the send: see
+                            # set_mode.
                             with self._send_lock:
+                                stay = self._rtl_over_start
+                                self.command_feedback.emit(
+                                    "Mission uploaded, AUTO not started (RTL)"
+                                    " - press AUTO to fly it" if stay else
+                                    f"Mission uploaded ({n_real_waypoints} waypoints) - starting AUTO"
+                                )
                                 self.master.mav.mission_set_current_send(
                                     self.master.target_system,
                                     self.master.target_component,
                                     1,  # index 1: the first REAL waypoint, index 0 is the home placeholder
                                 )
-                                self.master.mav.command_long_send(
-                                    self.master.target_system,
-                                    self.master.target_component,
-                                    mavutil.mavlink.MAV_CMD_DO_SET_MODE,
-                                    0,
-                                    mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                                    PLANE_MODES["AUTO"],
-                                    0, 0, 0, 0, 0,
-                                )
+                                if not stay:
+                                    self.master.mav.command_long_send(
+                                        self.master.target_system,
+                                        self.master.target_component,
+                                        mavutil.mavlink.MAV_CMD_DO_SET_MODE,
+                                        0,
+                                        mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                                        PLANE_MODES["AUTO"],
+                                        0, 0, 0, 0, 0,
+                                    )
                         else:
                             # Deliberately no set_current and no mode change:
                             # the aircraft keeps flying the leg it is on.
@@ -1244,6 +1366,8 @@ class MavlinkLink(QThread):
                         what = "Fence" if self._mission_kind == "fence" else "Mission"
                         self.command_feedback.emit(
                             f"{what} upload failed: {result_name}")
+                        if self._mission_restart:
+                            self.mission_start_failed.emit()
                     self._mission_state = None
                     self._mission_pending = None
                     self._mission_deadline = None
@@ -1253,8 +1377,17 @@ class MavlinkLink(QThread):
                 # ArduPilot may use either depending on version - handle both.
                 # Read once: a Clear can empty it from the window's thread.
                 pending = self._mission_pending
+                late = (self._mission_state is None
+                        and time.time() < self._late_until)
+                if late:
+                    # Of the mission taken to be aboard: it was not, quite.
+                    # Only the last item can be missing, or the aircraft
+                    # would not have asked for that one.
+                    pending = self._late_items
+                    if pending is None or msg.seq != len(pending) - 1:
+                        continue
                 if (
-                    self._mission_state == "uploading"
+                    (self._mission_state == "uploading" or late)
                     and pending is not None
                     and msg.seq < len(pending)
                     and getattr(msg, "mission_type", 0) == self.MISSION_TYPES[self._mission_kind]
@@ -1266,7 +1399,10 @@ class MavlinkLink(QThread):
                                 else self.DEFAULT_MISSION_FRAME)
                     # The vehicle is still asking for items, so the upload is
                     # alive however long the whole mission takes.
-                    self._mission_deadline = time.time() + MISSION_STEP_TIMEOUT_S
+                    if not late:
+                        self._mission_deadline = (
+                            time.time() + MISSION_STEP_TIMEOUT_S)
+                        self._mission_item_sent = True
                     with self._send_lock:
                         if self._mission_kind == "fence":
                             # A fence vertex carries no altitude, and
@@ -1313,8 +1449,11 @@ class MavlinkLink(QThread):
                 text = msg.text
                 if isinstance(text, bytes):
                     text = text.decode(errors="replace")
-                text = text.rstrip("\x00").strip()
-                self.status_text_update.emit(text, msg.severity)
+                text = text.rstrip("\x00")
+                if getattr(msg, "id", 0):
+                    self._gather_text(msg, text)
+                else:
+                    self.status_text_update.emit(text.strip(), msg.severity)
 
             elif mtype == "COMMAND_ACK":
                 try:
@@ -1405,11 +1544,35 @@ class MavlinkLink(QThread):
                     self._fence_params[name] = float(msg.param_value)
                     if name == "FENCE_ENABLE":
                         self._fence_confirm_deadline = None
+                        # Under the lock, as switching it off is: an answer
+                        # to the ON must not start this after the OFF.
+                        with self._send_lock:
+                            asked = (int(msg.param_value)
+                                     and self._fence_asked_until is not None)
+                            if asked:
+                                asked = time.time() < self._fence_asked_until
+                                self._fence_asked_until = None
+                            if asked and not self._fence_holds_polygon():
+                                # On, but the write of FENCE_TYPE before it
+                                # has not been answered: without the polygon
+                                # in it the corners are ignored. Written
+                                # again, and enforced, before anything is
+                                # called armed.
+                                self._fence_enforce_needed = True
+                                if not self._fence_enforce_tries:
+                                    self._fence_enforce_next = 0.0
+                                    self._fence_enforce_tries = (
+                                        self.FENCE_ENFORCE_TRIES)
                         if not int(msg.param_value):
                             # Off, so turning it on again takes in every
                             # type, the polygon with them.
                             self._fence_enforce_needed = False
                             self._fence_polygon_late = False
+                            if self._fence_asked_until is None:
+                                # And not from before an ON of ours that is
+                                # still to be answered: somebody switched it
+                                # off, and it is not asked for any more.
+                                self._fence_enforce_tries = 0
                         if not self._fence_enforce_needed:
                             # Not "on" while the polygon itself is still
                             # being asked for: _on_fence_enforce_ack says
@@ -1696,6 +1859,7 @@ class MavlinkLink(QThread):
                 armed = bool(
                     msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
                 )
+                self._heard_armed = armed
                 self.status_update.emit({"mode": mode, "armed": "YES" if armed else "no"})
 
                 # The aircraft saying which mode it is in is the only
@@ -1724,7 +1888,7 @@ class MavlinkLink(QThread):
                     # which would be a lie: it is not waiting for cruise,
                     # it is waiting for parameters it will not ask for
                     # again until this aircraft is back on the ground.
-                    if self._want_elevator:
+                    if self._want_elevator and not self._no_elevator():
                         missing = self._cg_setup_missing()
                         if missing:
                             self.elevator_status.emit(
@@ -1738,11 +1902,55 @@ class MavlinkLink(QThread):
                     # Back on the ground: let it try again from scratch,
                     # including after it had given up, and take the
                     # message down so the readout speaks for itself.
-                    if self._want_elevator and self._cg_setup_missing():
+                    if (self._want_elevator and not self._no_elevator()
+                            and self._cg_setup_missing()):
                         self._param_retries = 0
                         self._param_retry_next = time.time()
                         self.elevator_status.emit("")
                 self._was_armed = armed
+
+    @staticmethod
+    def _heading_rate(msg):
+        """How fast the heading is turning, rad/s, from an ATTITUDE.
+
+        yawspeed is not that: it is the gyro's rate about the aircraft's own
+        vertical axis, which leans over with the aircraft. In a 45 degree
+        bank it is 0.7 of the turn, and the rest is in pitchspeed.
+        """
+        c = math.cos(msg.pitch)
+        if abs(c) < 0.1:
+            return msg.yawspeed         # pointing straight up or down
+        return (msg.pitchspeed * math.sin(msg.roll)
+                + msg.yawspeed * math.cos(msg.roll)) / c
+
+    # A message over 50 characters comes in pieces sharing an id, numbered
+    # from 0; the last is the one that is not full. How long to wait for a
+    # piece before saying what did arrive.
+    TEXT_PIECE = 50
+    TEXT_WAIT_S = 2.0
+
+    def _gather_text(self, msg, text):
+        key = (msg.get_srcSystem(), msg.get_srcComponent(), msg.id)
+        held = self._texts.setdefault(key, {"severity": msg.severity,
+                                            "pieces": {}})
+        held["pieces"][msg.chunk_seq] = text
+        held["until"] = time.time() + self.TEXT_WAIT_S
+        pieces = held["pieces"]
+        last = max(pieces)
+        if len(pieces[last]) < self.TEXT_PIECE and len(pieces) == last + 1:
+            self._say_text(key)
+
+    def _say_unfinished_texts(self, now):
+        for key in [k for k, held in self._texts.items()
+                    if now >= held["until"]]:
+            self._say_text(key)
+
+    def _say_text(self, key):
+        held = self._texts.pop(key)
+        pieces, last = held["pieces"], max(held["pieces"])
+        # A piece that was lost is shown as lost, not closed up.
+        text = "".join(pieces.get(n, "...") for n in range(last + 1))
+        self.status_text_update.emit(text.strip(), held["severity"])
 
     def set_stream_rates(self, attitude_hz: float, position_hz: float,
                          full_telemetry: bool):
@@ -1843,6 +2051,7 @@ class MavlinkLink(QThread):
                 self._follow_choice(now)
             else:
                 self._choose_link(now)
+            self._tell_carried(now)
 
     def _begin_link(self, connection_string, now):
         """A link asked for: refuse a duplicate, else start opening it."""
@@ -2069,9 +2278,10 @@ class MavlinkLink(QThread):
         if (mtype == "HEARTBEAT" and _is_vehicle_heartbeat(msg)
                 and sysid != self._vehicle[0]):
             link.foreign = sysid
+        key, seq, checked = multilink.sender_and_sequence(msg)
         link.health.on_frame(
-            now, (sysid, compid), msg.get_seq(), sysid == self._vehicle[0],
-            msg.time_boot_ms if mtype == "ATTITUDE" else None)
+            now, key, seq, sysid == self._vehicle[0],
+            msg.time_boot_ms if mtype == "ATTITUDE" else None, checked)
         if mtype == "FILE_TRANSFER_PROTOCOL":
             # A parameter transfer is a conversation with one link - the
             # one it started on, which is where the aircraft answers.
@@ -2104,11 +2314,6 @@ class MavlinkLink(QThread):
         elif not link.drop_outs.unsteady:
             self._link_event("Link: %s failed - %s Reopening."
                              % (link.label, _sentence(link.error)), 4)
-        if len(self._links) == 1:
-            # The only link: nothing carries the aircraft now, and the big
-            # indicator says so, as it always has for a broken link.
-            self.connection_status.emit(
-                False, "Link error: %s Reopening." % _sentence(link.error))
         if link is self._active_link:
             # Off it at once, if anything else is carrying the aircraft -
             # by the rules for a link chosen by hand, if one was: by the
@@ -2118,6 +2323,38 @@ class MavlinkLink(QThread):
                 self._follow_choice(now)
             else:
                 self._choose_link(now)
+        self._tell_carried(now, broke=True)
+
+    def _tell_carried(self, now, broke=False):
+        """The big indicator: DISCONNECTED once the link in use has broken and
+        no other carries the aircraft, CONNECTED when one does again.
+
+        A link that is only quiet still counts as connected, as the one link
+        always has. However many links there are: it went by there being
+        exactly one, so two that both broke left CONNECTED up over nothing,
+        and a second link added to recover from a break never put it back.
+        """
+        link = self._active_link
+        if link.conn is not None and link.health.alive(now):
+            if not self._said_connected:
+                self._said_connected = True
+                self.connection_status.emit(
+                    True, "Connected (sysid=%d, compid=%d)" % self._vehicle)
+                # The window forgot these with the link, and the aircraft
+                # was asked for them only on connecting.
+                self._request_battery_limits()
+                self._terrain_follow = None
+                self._request_terrain_follow()
+                self._limits_tries = self.LIMITS_TRIES
+                self._limits_next = now + self.LIMITS_EVERY_S
+        elif ((self._said_connected or broke) and link.conn is None
+              and not any(l.conn is not None and l.health.alive(now)
+                          for l in self._links)):
+            self._said_connected = False
+            # Not known again until its next heartbeat; see _set_pid_mask.
+            self._heard_armed = True
+            self.connection_status.emit(
+                False, "Link error: %s Reopening." % _sentence(link.error))
 
     def _note_link_changes(self, now):
         """Say when a link comes up, drops, or carries another aircraft."""
@@ -2133,12 +2370,6 @@ class MavlinkLink(QThread):
                 else:
                     if not link.drop_outs.unsteady:
                         self._link_event("Link: %s is back" % link.label, 6)
-                    if len(self._links) == 1:
-                        # The only link, broken and now reopened: the
-                        # indicator goes back to CONNECTED by itself.
-                        self.connection_status.emit(
-                            True, "Connected (sysid=%d, compid=%d)"
-                            % self._vehicle)
                 if now - link.rates_at >= self.LINK_RATES_AGAIN_S:
                     # Its own rates, as every link needs - and again after
                     # a long silence, in case the aircraft restarted.
@@ -2310,12 +2541,40 @@ class MavlinkLink(QThread):
                 and senders is not None and senders <= then_senders
                 and now - self._vehicle_hb_at <= self.SIMULATOR_QUIET_S)
 
+    # Set back by more than this, the aircraft's clock has started again. Less
+    # is a frame that arrived out of turn, or a switch to a link running late.
+    BOOT_CLOCK_BACK_MS = 10_000
+
+    def _note_boot_clock(self, msg):
+        """Ask for the stream rates again if the aircraft has restarted.
+
+        They are the aircraft's to remember, and it forgets them with its
+        power: after a battery swap it streams its own defaults, and with
+        the ground radio left on nothing here said it had been away.
+        """
+        if (msg.get_srcSystem() != self.master.target_system
+                or msg.get_srcComponent() != self.master.target_component):
+            return
+        before, self._boot_ms = self._boot_ms, msg.time_boot_ms
+        if before is None or msg.time_boot_ms + self.BOOT_CLOCK_BACK_MS >= before:
+            return
+        now = time.time()
+        for link in self._links:
+            # Those not heard get theirs as they come back.
+            link.rates_at = (now if link.conn is not None
+                             and link.health.alive(now) else float("-inf"))
+        self.apply_stream_rates()
+
     def _note_vehicle_heartbeat(self, now):
         """The aircraft's own heartbeat, on the link in use. When what said
         it was the simulator may no longer be what is talking - the link
         was switched or opened again, another device sent, or it went quiet
         - the answer is forgotten and the question asked again: the
         simulator says so again, an aircraft never does."""
+        if (not self._multi and self._vehicle_hb_at
+                and now - self._vehicle_hb_at >= self.LINK_RATES_AGAIN_S):
+            # As each of several links does: _note_link_changes.
+            self.apply_stream_rates()
         if self._simulator and not self._simulator_holds(now):
             self._simulator = False
             self._simulator_peer = None
@@ -2715,6 +2974,16 @@ class MavlinkLink(QThread):
             return "the pitch telemetry setting"
         return ""
 
+    def _no_elevator(self):
+        """Whether it is known that this aircraft has no elevator to read.
+
+        An answer, and already on screen in its own words - not one still
+        awaited, which is how arming and disarming used to report it.
+        """
+        return self._elevator_ch is None and (
+            self._elevator_mixed
+            or len(self._servo_scan_seen) >= self.SERVO_SCAN_CHANNELS)
+
     def _may_configure(self):
         """Whether this is a moment to be talking to the aircraft at all.
 
@@ -2723,6 +2992,10 @@ class MavlinkLink(QThread):
         station repeating parameter reads and writing a parameter while
         somebody is trying to fly is not a thing worth defending, whatever
         the measured risk turns out to be.
+
+        Connected to in flight, the first second still counts as the ground:
+        the reads sent on connecting are what the balance check has to go
+        on for that flight. The one write does not go: see _set_pid_mask.
         """
         return self.master is not None and not self._was_armed
 
@@ -2805,6 +3078,7 @@ class MavlinkLink(QThread):
             return
         self._servo_scan_seen.clear()
         self._elevator_ch = None
+        self._elevator_mixed = False
         try:
             with self._send_lock:
                 for n in range(1, self.SERVO_SCAN_CHANNELS + 1):
@@ -2858,6 +3132,9 @@ class MavlinkLink(QThread):
     # landed - and a fence the pilot believes is on when it is not is
     # worse than no fence at all.
     FENCE_CONFIRM_S = 3.0
+    # And how long one that comes later than that is still taken for the
+    # answer. It can be the one that shows the polygon was left out.
+    FENCE_ANSWER_S = 15.0
 
     # A parameter list arrives as a stream with no end marker, so "done"
     # is decided by it going quiet. Long enough that a slow radio mid-list
@@ -3040,6 +3317,7 @@ class MavlinkLink(QThread):
             with self._send_lock:
                 self._fence_enforce_tries = 0
                 self._fence_enforce_needed = False
+                self._fence_asked_until = None
         if on and self._fence_params.get("FENCE_TYPE") is None:
             # Ask what the mask holds and finish the job when the answer
             # arrives, rather than writing the polygon bit over the top of
@@ -3064,6 +3342,10 @@ class MavlinkLink(QThread):
             if (had is None or self._fence_polygon_late
                     or not int(had) & self.FENCE_TYPE_POLYGON_BIT):
                 self._fence_enforce_needed = True
+        # Before the writes: the answer can be here before they are all out.
+        self._fence_confirm_deadline = time.time() + self.FENCE_CONFIRM_S
+        self._fence_asked_until = (time.time() + self.FENCE_ANSWER_S
+                                   if on else None)
         try:
             with self._send_lock:
                 if on:
@@ -3084,7 +3366,6 @@ class MavlinkLink(QThread):
             self.command_feedback.emit(
                 "Fence ON requested - breach action RTL" if on
                 else "Fence OFF requested")
-            self._fence_confirm_deadline = time.time() + self.FENCE_CONFIRM_S
         except Exception as e:
             self._fence_confirm_deadline = None
             self.command_feedback.emit(f"Failed to change the fence: {e}")
@@ -3116,11 +3397,11 @@ class MavlinkLink(QThread):
                     return      # switched off a moment ago
                 self._fence_enforce_tries -= 1
                 self._fence_enforce_next = now + self.FENCE_ENFORCE_EVERY_S
-                if held is not None and not int(held) & self.FENCE_TYPE_POLYGON_BIT:
+                if not self._fence_holds_polygon():
                     # That write has not been echoed, and without it the
                     # command below is refused.
                     self._set_param(b"FENCE_TYPE", float(
-                        int(held) | self.FENCE_TYPE_POLYGON_BIT))
+                        int(held or 0) | self.FENCE_TYPE_POLYGON_BIT))
                 self.master.mav.command_long_send(
                     self.master.target_system, self.master.target_component,
                     mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE, 0,
@@ -3128,11 +3409,17 @@ class MavlinkLink(QThread):
         except Exception:
             pass
 
+    def _fence_holds_polygon(self):
+        """Whether FENCE_TYPE, as the aircraft last gave it, has the polygon."""
+        held = self._fence_params.get("FENCE_TYPE")
+        return held is not None and bool(int(held) & self.FENCE_TYPE_POLYGON_BIT)
+
     def _on_fence_enforce_ack(self, result):
         """The aircraft's answer to _drive_fence_enforce."""
         if not self._fence_enforce_tries:
             return
-        if result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
+        if (result == mavutil.mavlink.MAV_RESULT_ACCEPTED
+                and self._fence_holds_polygon()):
             self._fence_enforce_tries = 0
             self._fence_enforce_needed = False
             self._fence_polygon_late = False
@@ -3281,7 +3568,9 @@ class MavlinkLink(QThread):
     def _on_terrain_follow_value(self, value):
         """A TERRAIN_FOLLOW reading, from wherever it came."""
         state = bool(int(value))
-        changed = state != self._terrain_follow
+        # The first reading is not a change: there is nothing it was before.
+        changed = (self._terrain_follow is not None
+                   and state != self._terrain_follow)
         self._terrain_follow = state
         if self._tf_wanted is not None and state == self._tf_wanted:
             self._tf_wanted = None          # the aircraft agrees; done
@@ -3476,13 +3765,14 @@ class MavlinkLink(QThread):
             self._servo_scan_seen.add(ch)
             mixed = self.SERVO_FUNCTION_MIXED.get(func)
             if mixed is not None and self._elevator_ch is None:
+                self._elevator_mixed = True
                 self.elevator_status.emit(f"{mixed} mixing not supported")
                 return
             if func == self.SERVO_FUNCTION_ELEVATOR:
                 self._elevator_ch = ch
                 self.elevator_status.emit("")
                 self._request_elevator_setup(ch)
-            elif (self._elevator_ch is None
+            elif (self._elevator_ch is None and not self._elevator_mixed
                     and len(self._servo_scan_seen) >= self.SERVO_SCAN_CHANNELS):
                 self.elevator_status.emit("no elevator output found")
             return
@@ -3562,6 +3852,8 @@ class MavlinkLink(QThread):
         if not self._may_configure():
             return
         self._pid_mask_wanted = value
+        if self._heard_armed:
+            return              # owed: it is written once back on the ground
         self._pid_mask_sent_at = time.monotonic()
         try:
             with self._send_lock:
@@ -3668,11 +3960,10 @@ class MavlinkLink(QThread):
         every loss counted before an outage.
         """
         try:
-            key = (msg.get_srcSystem(), msg.get_srcComponent())
-            seq = msg.get_seq()
+            key, seq, checked = multilink.sender_and_sequence(msg)
         except Exception:
             return
-        self._seq.count(key, seq, time.time())
+        self._seq.count(key, seq, time.time(), checked)
 
     def _emit_link_stats(self, now):
         """What the radio is actually carrying, once a second.
@@ -4071,7 +4362,8 @@ class MavlinkLink(QThread):
         took = sum(1 for w, g in results.values() if g is not None)
         lost = len(results) - took
         clamped = sum(1 for w, g in results.values()
-                      if g is not None and abs(g - w) > 1e-6)
+                      if g is not None and abs(g - w) > 1e-6
+                      and not same_param_value(g, w))
         parts = ["%d written" % took]
         if clamped:
             parts.append("%d changed by the aircraft" % clamped)
@@ -4378,6 +4670,9 @@ class MavlinkLink(QThread):
             resolved.append((wp[0], wp[1], alt, str(cmd).upper(),
                              str(frame).upper()))
         self._mission_all_sent = False
+        self._mission_item_sent = False
+        self._alt_acks_due = 0
+        self._late_items = None
         # Item 0 keeps the frame it has always had. It is a placeholder the
         # vehicle reads as home and never flies to, and the one thing that
         # must not become interesting.
@@ -4397,6 +4692,7 @@ class MavlinkLink(QThread):
         # the mission it accepted during this flight or before it: a Start
         # that was refused or never got there leaves the place it remembers
         # in the mission before, and a landing leaves it in the last flight.
+        self._clear_answer_by = None    # an answer from here on is this one's
         if restart:
             self._mission_aboard = None
         keep_place = (not restart and self._was_armed
@@ -4404,6 +4700,7 @@ class MavlinkLink(QThread):
                       and self._mission_aboard
                       == [(p[0], p[1]) for p in self._mission_pending])
         self._mission_restart = restart
+        self._rtl_over_start = False
         self._mission_state = "uploading" if keep_place else "awaiting_clear_ack"
         self._mission_deadline = time.time() + MISSION_STEP_TIMEOUT_S
         self.command_feedback.emit(
@@ -4433,6 +4730,44 @@ class MavlinkLink(QThread):
             return False
         return True
 
+    # How long the aircraft may still ask for an item of a mission taken to be
+    # aboard. It asks again after a second, or three on a slow link, and gives
+    # up by itself after eight.
+    LATE_ITEMS_S = 10.0
+
+    def _alt_ack_came(self):
+        """Count one answer off those Change Altitude still has coming.
+
+        False if it has none, and the answer is about something else.
+        """
+        with self._send_lock:
+            if not self._alt_acks_due:
+                return False
+            self._alt_acks_due -= 1
+            return True
+
+    # How long the aircraft has to answer a clear before the pilot is told
+    # that it did not, and how long after a refusal.
+    CLEAR_ANSWER_S = 5.0
+    CLEAR_REFUSED_S = 2.0
+
+    def _on_clear_answer(self, result):
+        """An answer about the mission, with one to Clear expected."""
+        if result == mavutil.mavlink.MAV_MISSION_INVALID_SEQUENCE:
+            return              # a spare item of the upload Clear stopped
+        if result != mavutil.mavlink.MAV_MISSION_ACCEPTED:
+            # A refusal, or that spare item again, finding the upload over.
+            # If the clear was obeyed, its own answer is close behind.
+            if self._clear_answer_by is not None:
+                self._clear_refused = True
+                self._clear_answer_by = min(
+                    self._clear_answer_by, time.time() + self.CLEAR_REFUSED_S)
+            return
+        if self._alt_ack_came() or self._clear_answer_by is None:
+            return              # Change Altitude's: it is the very same one
+        self._clear_answer_by = None
+        self.command_feedback.emit("Cleared onboard mission")
+
     def clear_mission(self):
         """
         Erase the vehicle's onboard mission via MISSION_CLEAR_ALL, standalone
@@ -4443,13 +4778,14 @@ class MavlinkLink(QThread):
         mid-flight, since a stale MISSION_ACK arriving afterward would
         otherwise be misread as this clear's result.
 
-        ArduPilot silently refuses to clear/modify a mission while it's
+        ArduPilot refuses to clear/modify a mission while it's
         actively flying it in AUTO (confirmed by testing: the identical
         clear works instantly in LOITER, but does nothing in AUTO) - so
         this forces LOITER first, then sends the actual clear ~0.5s later
         via the run() loop rather than blocking here with a sleep (this
         method is called directly from the GUI thread), giving the mode
         switch time to take effect onboard before the clear arrives.
+        Whether it was cleared is the aircraft's to say: see MISSION_ACK.
         """
         if self.master is None:
             self.command_feedback.emit("Not connected - can't clear mission")
@@ -4470,6 +4806,9 @@ class MavlinkLink(QThread):
         if fence_stopped:
             self.fence_failed.emit("stopped by Clear")
         self.set_mode("LOITER")
+        self._clear_answer_by = None
+        self._alt_acks_due = 0
+        self._late_items = None
         self._clear_mission_deadline = time.time() + 0.5
         self.command_feedback.emit("Switching to LOITER, then clearing mission...")
 
@@ -4565,6 +4904,11 @@ class MavlinkLink(QThread):
             return
         try:
             with self._send_lock:
+                if ((self._mission_state == "uploading"
+                     and self._mission_kind == "mission")
+                        or self._clear_answer_by is not None
+                        or self._clear_mission_deadline is not None):
+                    self._alt_acks_due += 1
                 self.master.mav.mission_item_send(
                     self.master.target_system,
                     self.master.target_component,
@@ -4614,6 +4958,11 @@ class MavlinkLink(QThread):
         except Exception as e:
             self.command_feedback.emit(f"Failed to change loiter radius: {e}")
 
+    # Chosen while Start Mission is uploading, these win: the mission goes
+    # aboard, and AUTO is left to the pilot (the user's decision,
+    # 2026-12-26). Other modes are followed by AUTO, as Start Mission says.
+    RTL_MODES = ("RTL", "QRTL")
+
     def set_mode(self, mode_name: str):
         """
         Request a flight mode change via MAV_CMD_DO_SET_MODE. Deliberately
@@ -4630,6 +4979,12 @@ class MavlinkLink(QThread):
             self.command_feedback.emit(f"Unknown mode: {mode_name}")
             return
 
+        # Before it goes: AUTO, if it is just being sent, is sent before this
+        # or not at all.
+        if mode_name in self.RTL_MODES:
+            self._rtl_over_start = True
+        elif mode_name == "AUTO":
+            self._rtl_over_start = False
         if not self._send_mode(mode_name, custom_mode):
             return
         # Hold it open until a heartbeat says the aircraft is in it. A
@@ -4684,6 +5039,13 @@ class MavlinkLink(QThread):
         stop (2026-10-12). Still in the mode it was in, the request may
         simply have been lost, and repeating it is what the repeat is for.
         """
+        if (mode in self.RTL_MODES
+                and self._mode_wanted not in self.RTL_MODES
+                and self._vehicle_mode not in (None, "AUTO") + self.RTL_MODES):
+            # From the transmitter, or a failsafe. Out of AUTO it can also be
+            # the mission before this one that has run out, which is no
+            # reason not to start the new one.
+            self._rtl_over_start = True
         if self._mode_wanted is not None:
             if mode == self._mode_wanted:
                 self._clear_mode_request()

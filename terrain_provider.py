@@ -814,7 +814,11 @@ class VehicleTerrainWorker(QThread):
                 elev = self._provider.elevation(where[0], where[1])
             except Exception:
                 elev = None
-            self._done = where
+            if elev is not None:
+                # Only an answer is one. A tile that would not download was
+                # not asked for again until the aircraft had moved, so on
+                # one parked there the height never came.
+                self._done = where
             self._next_at = time.time() + self.INTERVAL_S
             if self._running:
                 self.ready.emit(where[0], where[1], elev)

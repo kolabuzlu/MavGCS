@@ -92,6 +92,8 @@ class AdsbWorker(QThread):
         self._center = None  # (lat, lon) - the map's centre, not the vehicle's
         self._wake = threading.Event()
         self._provider_retry_at = {}  # provider name -> time.time() before which to skip it
+        # What each feed gave when it last answered, name -> contacts.
+        self._last_given = {}
         # When a feed last answered with the contacts now on the map, or
         # None while there are none up.
         self._answered_at = None
@@ -114,6 +116,8 @@ class AdsbWorker(QThread):
                 enabled, center = self._enabled, self._center
             if enabled and center is not None:
                 self._poll(*center)
+            elif not enabled:
+                self._last_given = {}
             self._wake.wait(POLL_INTERVAL_S)
             self._wake.clear()
 
@@ -125,7 +129,10 @@ class AdsbWorker(QThread):
         # single feed, and it keeps working when one of them is down.
         merged = {}
         answered = False
-        for name, template, parser in PROVIDERS:
+        # Contacts sent out below as the previous round had them, because
+        # the feed that saw them had yet to answer in this one.
+        held_over = False
+        for at, (name, template, parser) in enumerate(PROVIDERS):
             # Skip a provider that recently failed. urlopen's timeout does
             # NOT bound DNS/TLS connect retries - a dead adsb.lol was
             # measured taking 18s to fail against a 6s timeout, which
@@ -133,6 +140,7 @@ class AdsbWorker(QThread):
             # look frozen. Backing off keeps one dead feed from throttling
             # the live one.
             if time.time() < self._provider_retry_at.get(name, 0):
+                self._last_given.pop(name, None)
                 continue
 
             url = template.format(lat=lat, lon=lon, radius=RADIUS_NM)
@@ -154,9 +162,11 @@ class AdsbWorker(QThread):
                 # shows as failed in KiteGCS too) - park it briefly and let
                 # the others answer.
                 self._provider_retry_at[name] = time.time() + PROVIDER_COOLDOWN_S
+                self._last_given.pop(name, None)
                 continue
 
             self._provider_retry_at.pop(name, None)
+            given = self._last_given[name] = {}
             for ac in contacts:
                 if not isinstance(ac.get("lat"), (int, float)):
                     continue
@@ -169,14 +179,14 @@ class AdsbWorker(QThread):
                     continue
                 key = str(ac.get("hex")
                           or f"{ac.get('flight')}:{ac['lat']}:{ac['lon']}")
-                if key in merged:
+                if key in given:
                     continue
                 # baro_rate/geom_rate are ft/min; gs is knots; alt_baro is
                 # feet. Converted to metric on the display side.
                 vert = ac.get("baro_rate")
                 if not isinstance(vert, (int, float)):
                     vert = ac.get("geom_rate")
-                merged[key] = {
+                given[key] = {
                     "hex": ac.get("hex"),
                     "flight": str(ac.get("flight") or "").strip(),
                     "lat": ac.get("lat"),
@@ -188,11 +198,16 @@ class AdsbWorker(QThread):
                     "type": ac.get("t") or "",
                     "squawk": ac.get("squawk") or "",
                 }
+            for key, contact in given.items():
+                merged.setdefault(key, contact)
 
             # Emit after each provider rather than only once both are done,
             # so a fast feed paints immediately instead of waiting on a slow
             # one; a later provider just adds whatever it saw that this one
-            # didn't.
+            # didn't. What it saw last time stands until it has answered:
+            # the map takes each list as the whole of the traffic, so
+            # anything only the second feed knows went from the map, and its
+            # popup with it, every five seconds.
             #
             # Unless the overlay has been switched off in the meantime. A
             # fetch takes up to six seconds, so switching ADS-B off mid-poll
@@ -207,10 +222,23 @@ class AdsbWorker(QThread):
             with self._lock:
                 still_wanted = self._enabled
             if not still_wanted:
+                self._last_given = {}
                 return
             answered = True
             self._answered_at = time.monotonic()
-            self.contacts_ready.emit(list(merged.values()))
+            shown = dict(merged)
+            for later, _template, _parser in PROVIDERS[at + 1:]:
+                for key, contact in self._last_given.get(later, {}).items():
+                    shown.setdefault(key, contact)
+            held_over = len(shown) > len(merged)
+            self.contacts_ready.emit(list(shown.values()))
+
+        if held_over:
+            # The feed they were held for did not answer after all.
+            with self._lock:
+                still_wanted = self._enabled
+            if still_wanted:
+                self.contacts_ready.emit(list(merged.values()))
 
         # Every feed is failing or waiting out its cooldown, so nothing has
         # moved the contacts already drawn. Left up they sat frozen for two

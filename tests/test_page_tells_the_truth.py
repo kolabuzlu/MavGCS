@@ -14,6 +14,17 @@ document. Each numbered part failed on V2.5.4:
    connection.
 5. The terrain radar drew its rings over ground it knew nothing about,
    which looks the same as all clear, and hid the text saying so.
+
+And these on V2.5.5:
+
+6. A sent waypoint whose type was changed was not marked as unsent.
+7. A Start Mission that never got through left its points drawn as sent.
+8. "Queue waypoints" ticked while a fence was being drawn: the clicks went
+   on placing fence corners.
+9. Clicking the Hybrid basemap when it was chosen already took the satellite
+   picture away.
+10. A waypoint typed as 82.5 m was labelled 83m on the map, though it was
+    sent, and flown, as 82.5.
 """
 
 import os
@@ -111,12 +122,16 @@ var trFan = null, TR_HALF_ANGLE = 60;
 var TR_SCALE_MIN = 5, TR_SCALE_MAX = 2000, trScaleM = 120;
 function trRenderTerrainRadar() {}
 """
-NAMES = ("wpTypedAlt", "applyWaypoint", "wpIsDirty", "noteMissionSending",
+NAMES = ("wpTypedAlt", "wpAltText", "wpFrameTag",
+         "applyWaypoint", "wpIsDirty", "noteMissionSending",
          "markMissionSent", "setWaypointKind", "refreshWaypointIcons",
+         "markMissionUnsent", "commitWaypoints", "uncommitWaypoints",
          "setFenceAccepted", "setFenceArmed", "setFenceFailed", "clearFence",
          "trBuildTerrainGeometry", "trApplyScale")
+TAGS = re.search(r"\nvar WP_FRAME_TAGS = .*?;", PAGE, re.S).group()
 engine = QJSEngine()
-result = engine.evaluate(STAND_INS + "\n".join(map(function_source, NAMES)))
+result = engine.evaluate(STAND_INS + TAGS
+                         + "\n".join(map(function_source, NAMES)))
 if result.isError():
     raise SystemExit("the page's JavaScript did not load: " + result.toString())
 
@@ -182,6 +197,102 @@ note("the marker is a loiter at the mission's altitude",
      js("c._wpCmd === 'LOITER' && c._wpAlt === 120"),
      js("c._wpCmd + ' ' + c._wpAlt"))
 note("and no other point is touched", js("a._wpAlt === 180 && !a._wpCmd"))
+
+print("")
+print("6. the type of a sent waypoint")
+js("var t = {_wpId: 11, _wpSent: true, _wpAlt: 100, _wpCmd: 'WAYPOINT'};"
+   " sentLayers = [t]; allWaypointLayers = [t];")
+js("noteMissionSending([[11, 100, 'WAYPOINT']]); markMissionSent();")
+note("sent: nothing to say", js("!wpIsDirty(t)"))
+js("t._wpCmd = 'LOITER';")
+note("made a loiter: not sent yet", js("wpIsDirty(t)"))
+js("noteMissionSending([[11, 100, 'LOITER']]); t._wpCmd = 'LAND';"
+   " markMissionSent();")
+note("changed again while that was on its way: still not", js("wpIsDirty(t)"))
+js("t._wpCmd = 'LOITER';")
+note("and back to what the aircraft has: nothing to say", js("!wpIsDirty(t)"))
+
+print("")
+print("7. a Start Mission that never got through")
+DRAW = (" waypointMarkers = [m1, m2]; waypointLine = {pts: [1, 2], style: {},"
+        "   setStyle: function (s) { this.style = s; }};"
+        " allWaypointLayers = [m1, m2, waypointLine]; sentLayers = [];")
+js("var wpDefaultAlt = null, WP_DRAFT = 'yellow', waypointLine = null;"
+   " L.polyline = function () { return {pts: [], style: {},"
+   "   addTo: function () { return this; },"
+   "   setStyle: function (s) { this.style = s; },"
+   "   addLatLng: function (p) { this.pts.push(p); }}; };"
+   " var m1 = {_wpId: 1, _wpAlt: null, _wpCmd: 'WAYPOINT', _wpNum: 1},"
+   "     m2 = {_wpId: 2, _wpAlt: 90, _wpCmd: 'WAYPOINT', _wpNum: 2};"
+   + DRAW + " var first = waypointLine;")
+js("commitWaypoints(); m2._wpCmd = 'LOITER'; m1._wpAlt = 100;")
+note("started: drawn as sent, as before",
+     js("m1._wpSent && m2._wpSent && waypointMarkers.length === 0"))
+js("uncommitWaypoints([[1, null, 'WAYPOINT'], [2, 90, 'WAYPOINT']]);",
+   optional=True)
+note("failed: a drawing again, as it was before Start",
+     js("!m1._wpSent && !m2._wpSent && m1._wpAlt === null && m2._wpAlt === 90"
+        " && m2._wpCmd === 'WAYPOINT' && waypointMarkers.length === 2"
+        " && sentLayers.length === 0"))
+note("on its own line, and with no other left over",
+     js("waypointLine === first && waypointLine.style.color === 'yellow'"
+        " && allWaypointLayers.length === 3"))
+js("commitWaypoints(); markMissionUnsent();", optional=True)
+note("the next one already begun: those that never went say so",
+     js("wpIsDirty(m1) && wpIsDirty(m2)"))
+js("noteMissionSending([[1, 100, 'WAYPOINT'], [2, 90, 'WAYPOINT']]);"
+   " m1._wpAlt = 100; markMissionSent();")
+note("until an Update has taken them", js("!wpIsDirty(m1) && !wpIsDirty(m2)"))
+js("allWaypointLayers = [a, c];")
+
+print("")
+print("8. what a click on the map means")
+body = function_source("setWaypointMode")
+engine.evaluate("(function () { return this; })().fenceDrawing = true;")
+js("var fenceDrawing = true, terrainDrawing = true, waypointMode = false,"
+   " turnedOff = [];"
+   " setFenceDrawing = function (on) { turnedOff.push(['fence', on]);"
+   "   fenceDrawing = on; };"
+   " function setTerrainUploadState(s) { turnedOff.push(['terrain', s]);"
+   "   terrainDrawing = false; }"
+   " map.getContainer = function () { return element(); };")
+engine.evaluate(body)
+js("setWaypointMode(true);", optional=True)
+note("waypoints asked for: fence and terrain drawing are off",
+     js("!fenceDrawing && !terrainDrawing"), js("JSON.stringify(turnedOff)"))
+js("turnedOff = []; fenceDrawing = true; setWaypointMode(false);", optional=True)
+note("waypoints turned off: a fence being drawn is left alone",
+     js("fenceDrawing && turnedOff.length === 0"))
+
+print("")
+print("10. the height on a waypoint's label")
+js("var wpDefaultAlt = null, h = {_wpId: 21, _wpFrame: 'RELATIVE'};")
+for metres, label in ((82.5, "82.5m"), (82.25, "82.25m"), (120.05, "120.05m"),
+                      (0.1, "0.1m"), (1050.75, "1050.75m"),
+                      # As they have always been.
+                      (120, "120m"), (0, "0m"), (-20, "-20m"), (1200, "1200m"),
+                      (90.0, "90m")):
+    js("h._wpAlt = %r;" % metres)
+    note("%g m" % metres, js("wpAltText(h)") == label, js("wpAltText(h)"))
+js("h._wpAlt = 82.5; h._wpFrame = 'ABSOLUTE';")
+note("above sea level: said as before", js("wpAltText(h)") == "82.5m amsl",
+     js("wpAltText(h)"))
+js("h._wpAlt = null; h._wpFrame = 'RELATIVE';")
+note("none decided yet: no label, as before", js("wpAltText(h)") == "")
+js("wpDefaultAlt = 100;")
+note("the mission's own: as before", js("wpAltText(h)") == "100m",
+     js("wpAltText(h)"))
+js("wpDefaultAlt = null;")
+
+print("")
+print("9. the Hybrid basemap")
+groups = re.findall(r"L\.layerGroup\(\[([^\]]*)\]\)", PAGE)
+listed = re.search(r"L\.control\.layers\(\s*\{(.*?)\}", PAGE, re.S)
+alone = re.findall(r":\s*(\w+)", listed.group(1)) if listed else []
+note("shares no layer with an entry of its own",
+     bool(groups) and bool(alone) and not [
+         name for g in groups for name in re.split(r"[,\s]+", g)
+         if name and name in alone], groups)
 
 print("")
 print("4. the fence")
