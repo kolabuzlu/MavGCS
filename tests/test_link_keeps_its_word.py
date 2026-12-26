@@ -32,6 +32,7 @@ os.environ.setdefault("MAVLINK20", "1")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, Qt
+from pymavlink import mavutil
 
 import mavlink_link
 import multilink
@@ -358,17 +359,18 @@ note("and one really lost still is",
 print("")
 print("9. UDP to a program that is not listening yet")
 mavlink_link._open_mavlink_connection = real_open
-number = free_port()
-link = watched(MavlinkLink("udpout:127.0.0.1:%d" % number))
-link.start()
-wait_for(lambda: False, 1.5)
-note("it is waited for", link.isRunning(), link.told)
-far = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-far.bind(("127.0.0.1", number))
-far.settimeout(0.2)
+as_it_is = mavutil.mavudp.recv
 
 
-def answer():
+def unheard(self, n=None):
+    """macOS: nobody says that the heartbeat went to nobody."""
+    try:
+        return as_it_is(self, n)
+    except ConnectionResetError:
+        return ""
+
+
+def answer(far, link):
     mouth = M.MAVLink(None, srcSystem=1, srcComponent=1)
     end = time.time() + 6
     while time.time() < end and True not in link.told:
@@ -381,12 +383,23 @@ def answer():
             M.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 5, 4, 3).pack(mouth), who)
 
 
-if link.isRunning():
-    threading.Thread(target=answer, daemon=True).start()
-    wait_for(lambda: True in link.told, 6.0)
-note("and connected to when it is", True in link.told, link.told)
-link.stop()
-far.close()
+for what, recv in (("as this system has it", as_it_is),
+                   ("not told that nobody listens", unheard)):
+    mavutil.mavudp.recv = recv
+    number = free_port()
+    link = watched(MavlinkLink("udpout:127.0.0.1:%d" % number))
+    link.start()
+    wait_for(lambda: False, 1.5)
+    note("%s: it is waited for" % what, link.isRunning(), link.told)
+    far = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    far.bind(("127.0.0.1", number))
+    far.settimeout(0.2)
+    if link.isRunning():
+        threading.Thread(target=answer, args=(far, link), daemon=True).start()
+        wait_for(lambda: True in link.told, 6.0)
+    note("and connected to when it is", True in link.told, link.told)
+    link.stop()
+    far.close()
 
 print("")
 if fails:

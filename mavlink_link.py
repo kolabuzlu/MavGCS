@@ -876,13 +876,16 @@ class MavlinkLink(QThread):
                         type="HEARTBEAT", blocking=True, timeout=1)
                 except OSError as e:
                     # As in the loop below: a bridge that is not listening
-                    # yet, which is what this is waiting for. The heartbeat
-                    # is repeated, since the one before bounced.
+                    # yet, which is what this is waiting for.
                     if not (getattr(e, "winerror", None) == 10054
                             and isinstance(self.master, mavutil.mavudp)):
                         raise
                     hb = None
                     time.sleep(0.5)
+                if hb is None and not getattr(self.master, "udp_server", True):
+                    # On an outgoing UDP link nothing comes before the bridge
+                    # has heard from us, and the heartbeat before this one
+                    # may have gone to nobody. Only Windows says so.
                     with self._send_lock:
                         self.master.mav.heartbeat_send(
                             mavutil.mavlink.MAV_TYPE_GCS,

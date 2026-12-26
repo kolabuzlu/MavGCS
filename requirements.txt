@@ -1,5 +1,7 @@
 PySide6
-pymavlink
+# 2.4.50 on Windows sends from the port it sends to, so an outgoing UDP link
+# to a program on the same computer talks to itself (put right after it).
+pymavlink!=2.4.50
 pyserial
 numpy
 tifffile
