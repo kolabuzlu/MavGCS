@@ -77,3 +77,4 @@ one first tagged.
 | V2.5.3 | `5dd508a570` | 2026-10-13 | Terrain Upload sends each part once, again only if still missing 2 s later: no more flooding a flight controller's USB |
 | V2.5.4 | `3d044c5877` | 2026-10-13 | Terrain over open sea as 0 m, and from the 90 m map where Copernicus withholds its 30 m one (Kars, Igdir, Cildir) |
 | V2.5.5 | `5548d7e3b0` | 2026-12-26 | 17 bugs from the full review of V2.5.4: missions, fence, battery, traffic, updater; a comma is a decimal point in every number box. Windows first, macOS to follow |
+| V2.5.6 | `520dd021b0` | 2026-12-27 | The rest of the full review of V2.5.4, RTL winning over a Start Mission still on its way, and four faults from the final check against V2.5.4. Windows first, macOS to follow |
