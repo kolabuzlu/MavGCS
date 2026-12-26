@@ -1067,14 +1067,46 @@ function wpIsDirty(m) {
         && m._wpAlt !== m._wpSentAlt;
 }
 
+// The altitudes that have just left for the vehicle, [[id, altitude], ...].
+// Kept apart from what the markers say, which can be edited again before
+// the vehicle has answered.
+function noteMissionSending(pairs) {
+    var byId = {};
+    for (var i = 0; i < pairs.length; i++) { byId[pairs[i][0]] = pairs[i][1]; }
+    for (var j = 0; j < sentLayers.length; j++) {
+        var m = sentLayers[j];
+        if (m && m._wpId && byId[m._wpId] !== undefined) {
+            m._wpSendingAlt = byId[m._wpId];
+        }
+    }
+}
+
 // Called once the VEHICLE has acknowledged the mission - not when we press
-// send, so a failed or lost upload keeps showing as pending.
+// send, so a failed or lost upload keeps showing as pending. What it has
+// is what was sent, not what the marker says by now: an altitude edited in
+// between was shown as live, and the aircraft flew the old one.
 function markMissionSent() {
     for (var i = 0; i < sentLayers.length; i++) {
         var m = sentLayers[i];
-        if (m && m._wpId) { m._wpSentAlt = m._wpAlt; }
+        if (m && m._wpId) {
+            m._wpSentAlt = (m._wpSendingAlt !== undefined)
+                ? m._wpSendingAlt : m._wpAlt;
+        }
     }
     refreshWaypointIcons();
+}
+
+// A waypoint Python has changed: the Start Mission dialog made a loiter of
+// a landing, at the mission's altitude. Without this the marker went on
+// saying LAND at 0 m, and Apply would have sent that.
+function setWaypointKind(id, cmd, alt) {
+    for (var i = 0; i < allWaypointLayers.length; i++) {
+        var m = allWaypointLayers[i];
+        if (!m || m._wpId !== id) { continue; }
+        m._wpCmd = cmd;
+        m._wpAlt = alt;
+        refreshWpIcon(m);
+    }
 }
 
 function refreshWaypointIcons() {
@@ -1235,15 +1267,24 @@ function wpTypeChanged() {
     }
 }
 
+// The altitude typed into the box. "120,5" is a hundred and twenty and a
+// half wherever the decimal point is a comma; with the comma simply dropped
+// it was sent as 1205. "1,200" goes on being twelve hundred.
+function wpTypedAlt(text) {
+    var t = String(text).replace(/[^0-9.,]/g, '');
+    if (/^[0-9]+,[0-9]*$/.test(t) && !/^[0-9]{1,3},[0-9]{3}$/.test(t)) {
+        t = t.replace(',', '.');
+    }
+    return parseFloat(t.replace(/,/g, ''));
+}
+
 // Applied to the marker and reported to Python, which owns the mission.
 // Nothing reaches the vehicle until Start or Update Mission is pressed.
 function applyWaypoint(id) {
     var altEl = document.getElementById('wp-alt-input');
     var cmdEl = document.getElementById('wp-cmd-input');
     var cmd = cmdEl ? cmdEl.value : 'WAYPOINT';
-    var v = altEl
-        ? parseFloat(String(altEl.value).replace(/[^0-9.]/g, ''))
-        : NaN;
+    var v = altEl ? wpTypedAlt(altEl.value) : NaN;
     for (var i = 0; i < allWaypointLayers.length; i++) {
         var m = allWaypointLayers[i];
         if (!m || m._wpId !== id) { continue; }
@@ -2416,6 +2457,7 @@ function clearFence() {
     fencePoints = [];
     if (fenceShape) { map.removeLayer(fenceShape); fenceShape = null; }
     if (fenceLive) { map.removeLayer(fenceLive); fenceLive = null; }
+    fenceNotSent = false;
     setFenceDrawing(false);
     bridge.fenceCleared();
 }
@@ -2445,16 +2487,22 @@ function setFenceAccepted(pts) {
     }
     fencePoints = [];
     fenceArmed = false;
+    fenceNotSent = false;
     refreshFenceButtons();
 }
 
 // Whether the aircraft has told us its fence is on. Only an echoed
 // FENCE_ENABLE sets this; asking for it does not.
 var fenceArmed = false;
+// The shape on the map is certainly not one the aircraft has.
+var fenceNotSent = false;
 
 function setFenceArmed(on) {
     fenceArmed = !!on;
     if (!fenceLive) { return; }
+    // The aircraft's fence is on, but it is not this one: that failed, and
+    // it goes on saying so until one is accepted or it is cleared.
+    if (fenceNotSent) { return; }
     fenceLive.setStyle(fenceArmed
         ? {color: '#ff9800', dashArray: null, weight: 3, fillOpacity: 0.08}
         : {color: '#ff9800', dashArray: '6,5', weight: 2, fillOpacity: 0.05});
@@ -2474,14 +2522,20 @@ function setFenceArmed(on) {
 // The upload did not get there. Red, and it says so on the map rather
 // than only in the message log, because the shape is what the pilot is
 // looking at when they wonder whether it worked.
-function setFenceFailed(reason) {
+//
+// wiped: the aircraft had already dropped the fence it held. Without that,
+// one accepted before may well be in force still, and the aircraft saying
+// its fence is on goes on being believed.
+function setFenceFailed(reason, wiped) {
     if (!fenceLive) {
         // Nothing was ever accepted, so it is the drawing that failed.
         if (!fenceShape) { return; }
         fenceLive = fenceShape;
         fenceShape = null;
+        wiped = true;
     }
     fenceArmed = false;
+    if (wiped) { fenceNotSent = true; }
     fenceLive.setStyle({color: '#d32f2f', weight: 3, dashArray: '6,5',
                         fillOpacity: 0.06});
     fenceLive.unbindTooltip();
@@ -3474,8 +3528,15 @@ function setTerrainFan(elevJson, rangeM, angCells, radCells) {
 
 function trBuildTerrainGeometry() {
     if (!trFan) return;
-    document.getElementById('tr-svg').style.display = 'block';
-    document.getElementById('tr-placeholder').style.display = 'none';
+    // Nothing known anywhere ahead is nothing drawn, and then the text says
+    // why. Hidden behind an empty fan, "download failed - retrying" was
+    // never seen by anybody.
+    var known = trFan.elev.some(function (e) {
+        return e !== null && e !== undefined;
+    });
+    document.getElementById('tr-svg').style.display = known ? 'block' : 'none';
+    document.getElementById('tr-placeholder').style.display =
+        known ? 'none' : 'flex';
 
     var range = trFan.rangeM, ang = trFan.angCells, rad = trFan.radCells;
     var half = TR_HALF_ANGLE;
@@ -4075,6 +4136,17 @@ class MapView(QWebEngineView):
         (no new sampling) colour recompute - called on every telemetry tick."""
         self._run_js(f"setTerrainRef({alt_msl}, {ground_speed}, {climb_mps});")
 
+    def note_mission_sending(self, waypoints, default_alt):
+        """The altitudes just sent, for when the vehicle accepts them."""
+        self._run_js("noteMissionSending(%s);" % json.dumps(
+            [[w["id"], float(default_alt if w["alt"] is None else w["alt"])]
+             for w in waypoints]))
+
+    def set_waypoint_kind(self, wp_id, cmd, alt):
+        """A waypoint's type and altitude, changed here and not on the map."""
+        self._run_js("setWaypointKind(%d, %s, %s);"
+                     % (int(wp_id), json.dumps(str(cmd)), float(alt)))
+
     def mark_mission_sent(self):
         """The vehicle has accepted the mission: edited altitudes are live."""
         self._run_js("markMissionSent();")
@@ -4123,9 +4195,10 @@ class MapView(QWebEngineView):
         self._run_js("setTerrainUploadState(%s, %s);"
                      % (json.dumps(str(state)), json.dumps(str(text))))
 
-    def set_fence_failed(self, reason):
+    def set_fence_failed(self, reason, wiped=False):
         """The upload did not get there - say so on the shape itself."""
-        self._run_js("setFenceFailed(%s);" % json.dumps(str(reason)))
+        self._run_js("setFenceFailed(%s, %s);" % (
+            json.dumps(str(reason)), json.dumps(bool(wiped))))
 
     def set_active_waypoint(self, wp_id):
         """Mark the leg being flown. -1 clears it."""

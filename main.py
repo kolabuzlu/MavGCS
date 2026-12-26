@@ -4639,6 +4639,7 @@ class MainWindow(QMainWindow):
         # widget stores roll/pitch in radians and drops yaw entirely.
         self._last_att_deg = (0.0, 0.0, 0.0)   # yaw, pitch, roll
         self._last_groundspeed = 0.0
+        self._last_heading = 0.0
         self._last_climb = 0.0
 
         # Runs independently of the mavlink connection lifecycle (it just
@@ -4994,6 +4995,12 @@ class MainWindow(QMainWindow):
         """Direction of travel, which the map draws alongside the heading -
         the gap between the two is the crab angle."""
         self.map_view.set_ground_track(course_deg, groundspeed)
+        # The terrain radar is told here and not in on_position, which the
+        # same message reaches first: there the course was still the one
+        # before, and in a turn the Live AGL slice trailed behind.
+        self.terrain_worker.update_telemetry(
+            self._last_lat, self._last_lon, self._last_heading,
+            self._last_groundspeed, course_deg if course_deg >= 0.0 else None)
 
     # Below this the aircraft is not really going anywhere, and
     # distance/speed turns into hours that change every second.
@@ -5267,7 +5274,7 @@ class MainWindow(QMainWindow):
         self.guided_panel.set_last_alt(alt)
         self.telemetry.set_value("altitude", f"{alt:.2f}")
         self.map_view.update_position(lat, lon, heading)
-        self.terrain_worker.update_telemetry(lat, lon, heading, self._last_groundspeed)
+        self._last_heading = heading    # for on_ground_track, which is next
         self.map_view.update_terrain_reference(
             self._last_amsl_alt, self._last_groundspeed, self._last_climb
         )
@@ -6260,8 +6267,11 @@ class MainWindow(QMainWindow):
         link = self._require_link()
         if not link:
             return
-        self._pending_fence = list(points)
-        link.upload_fence(points)
+        # Only if it was started. Refused - another upload still going -
+        # these corners are not on their way, and held here they were drawn
+        # as the armed fence when the other one was accepted.
+        if link.upload_fence(points):
+            self._pending_fence = list(points)
 
     def on_fence_cleared(self):
         """The fence is discarded on the map, so switch it off as well."""
@@ -6270,10 +6280,16 @@ class MainWindow(QMainWindow):
         self._recheck_fence_containment()
         link = self._require_link()
         if link:
+            # One still on its way as well, or it is accepted a moment later
+            # and switched on with nothing drawn to show for it.
+            link.cancel_fence_upload()
             link.set_fence_enabled(False)
 
     def on_fence_uploaded(self):
         """Accepted by the vehicle: enable it, and draw it as real."""
+        if not self._pending_fence:
+            # Cleared while this answer was on its way here.
+            return
         link = self._require_link()
         if link:
             link.set_fence_enabled(True)
@@ -6293,7 +6309,8 @@ class MainWindow(QMainWindow):
         self._pending_fence = []
         self._fence_points = []
         self._recheck_fence_containment()
-        self.map_view.set_fence_failed(reason)
+        self.map_view.set_fence_failed(
+            reason, bool(self.link and self.link.fence_wiped))
 
     def on_fence_enabled(self, enabled):
         """What the aircraft says its fence is doing.
@@ -6838,7 +6855,13 @@ class MainWindow(QMainWindow):
                              and last.get("cmd", "WAYPOINT") == "LAND")
         if end == "LOITER":
             last["cmd"] = "LOITER"
-        link.upload_and_start_mission(
+        if overwrote_landing:
+            # Its altitude was where it would touch down - 0, on the ground -
+            # and circling at that flies into it. The mission's altitude,
+            # like any point that was given none of its own.
+            last["alt"] = None
+            self.map_view.set_waypoint_kind(last["id"], "LOITER", alt)
+        started = link.upload_and_start_mission(
             [(w["lat"], w["lon"], w["alt"], w.get("cmd", "WAYPOINT"),
               w.get("frame", "RELATIVE"))
              for w in self._waypoint_queue], alt
@@ -6874,8 +6897,8 @@ class MainWindow(QMainWindow):
         # air indefinitely.
         if overwrote_landing:
             self.on_command_feedback(
-                "That waypoint was set to Land - it is now a loiter, so "
-                "the mission no longer lands.")
+                "That waypoint was set to Land - it is now a loiter at "
+                "%.0f m, so the mission no longer lands." % alt)
         # Keep the batch: its altitudes stay editable, and Update re-sends it.
         self._sent_mission = list(self._waypoint_queue)
         self._mission_default_alt = alt
@@ -6894,6 +6917,8 @@ class MainWindow(QMainWindow):
         # sent - only remove them when the user explicitly clicks Clear.
         self._waypoint_queue = []
         self.map_view.commit_waypoints()
+        if started:
+            self.map_view.note_mission_sending(self._sent_mission, alt)
         self.waypoint_panel.set_count(0)
 
     def on_mission_uploaded(self):
@@ -6912,13 +6937,14 @@ class MainWindow(QMainWindow):
         if not link:
             return
         default = self._mission_default_alt if self._mission_default_alt else self._last_alt
-        link.upload_and_start_mission(
+        if link.upload_and_start_mission(
             [(w["lat"], w["lon"], w["alt"], w.get("cmd", "WAYPOINT"),
               w.get("frame", "RELATIVE"))
              for w in self._sent_mission],
             default,
             restart=False,
-        )
+        ):
+            self.map_view.note_mission_sending(self._sent_mission, default)
 
     @staticmethod
     def _split_connection_string(connection_string):

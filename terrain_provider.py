@@ -383,6 +383,9 @@ class TerrainProvider:
                 return tile
             if outcome == "failed":
                 self._failed[key] = time.monotonic() + TILE_RETRY_S
+                # _fetch has already said the download is over, but it could
+                # not say how: this is where it becomes a failure.
+                self._notify(force=True)
                 return None
         # Land, by the list, that the store has no tile for in either set:
         # no data - never sea.
@@ -642,14 +645,21 @@ class TerrainRadarWorker(QThread):
         super().__init__(parent)
         self._running = True
         self._lock = threading.Lock()
-        self._telem = None  # (lat, lon, heading_deg, speed_mps)
+        self._telem = None  # (lat, lon, heading_deg, speed_mps, course_deg)
         self._range_m = self.RANGE_STEPS[0]
         self._last_sample = None  # (lat, lon, heading, range, time)
 
-    def update_telemetry(self, lat, lon, heading_deg, speed_mps):
-        """Thread-safe - call from the GUI thread on every position/vfr update."""
+    def update_telemetry(self, lat, lon, heading_deg, speed_mps,
+                         course_deg=None):
+        """Thread-safe - call from the GUI thread on every position/vfr update.
+
+        course_deg is the direction of travel, which in a crosswind is not
+        where the nose points: the fan looks along the nose, the slice of
+        ground along the track. None while it is unknown, standing still
+        above all, and the nose is then the best there is for both.
+        """
         with self._lock:
-            self._telem = (lat, lon, heading_deg, speed_mps)
+            self._telem = (lat, lon, heading_deg, speed_mps, course_deg)
 
     def _next_range(self, speed_mps):
         need = speed_mps * self.LOOKAHEAD_S
@@ -686,7 +696,7 @@ class TerrainRadarWorker(QThread):
             if telem is None:
                 time.sleep(self.POLL_INTERVAL_S)
                 continue
-            lat, lon, heading, speed = telem
+            lat, lon, heading, speed, course = telem
             self._range_m = self._next_range(speed)
 
             cell_m = self._range_m / self.RAD_CELLS
@@ -714,8 +724,8 @@ class TerrainRadarWorker(QThread):
                     # it, so this is nearly free.
                     behind = self._range_m * self.PROFILE_BEHIND_FRAC
                     prof = provider.track_profile(
-                        lat, lon, heading, behind, self._range_m,
-                        self.PROFILE_SAMPLES)
+                        lat, lon, heading if course is None else course,
+                        behind, self._range_m, self.PROFILE_SAMPLES)
                     self.profile_ready.emit(prof, behind, self._range_m)
                 except Exception:
                     pass

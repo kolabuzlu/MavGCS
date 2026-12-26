@@ -662,6 +662,11 @@ class MavlinkLink(QThread):
         self._param_progress = None
         self._trim_throttle = None
         self._batt_params = {}
+        # {battery id: [reports heard, has a current sensor]}
+        self._batteries = {}
+        # Reads made on connecting and still unanswered: _ask_limits_again.
+        self._limits_tries = 0
+        self._limits_next = 0.0
         self._home_alt = None       # metres AMSL, from HOME_POSITION
         self._full_telemetry = full_telemetry
         self._home_lat = None
@@ -694,6 +699,23 @@ class MavlinkLink(QThread):
         # losing it is what sends the enable down the polygon-only path.
         # One more ask costs three small packets.
         self._fence_read_retry = None
+        # A polygon added to a fence that was already on: whether the
+        # aircraft still has to be told to enforce it, and the tries left.
+        # See _drive_fence_enforce.
+        self._fence_enforce_needed = False
+        self._fence_enforce_tries = 0
+        self._fence_enforce_next = 0.0
+        # The polygon was added to FENCE_TYPE while the fence was on, by
+        # whatever hand, and nothing has made the aircraft take it in since.
+        self._fence_polygon_late = False
+        # The aircraft has dropped the fence it held to make room for one
+        # that has not been accepted yet: it certainly has none.
+        self.fence_wiped = False
+        # Whether the last item of the upload in progress has gone out.
+        self._mission_all_sent = False
+        # The positions of the mission the aircraft last accepted, while its
+        # place in that one still means something. See keep_place.
+        self._mission_aboard = None
         # Kept so a failed upload can be tried again without making
         # the pilot draw the whole thing a second time.
         self._fence_retry_left = 0
@@ -857,6 +879,8 @@ class MavlinkLink(QThread):
             self._request_fence_params()
             self._request_terrain_follow()
             self._request_simulator_check()
+            self._limits_tries = self.LIMITS_TRIES
+            self._limits_next = time.time() + self.LIMITS_EVERY_S
             self._param_retries = 0
             self._param_retry_next = time.time() + self.PARAM_RETRY_EVERY_S
             if self._want_elevator:
@@ -903,6 +927,10 @@ class MavlinkLink(QThread):
             self._drive_mode_request(now)
             # And the same for a terrain-following press.
             self._drive_terrain_follow(now)
+            # And for a polygon added to a fence that was already on.
+            self._drive_fence_enforce(now)
+            # What the aircraft was asked on connecting and never answered.
+            self._ask_limits_again(now)
             # A terrain upload, if one is running or was asked for.
             self._drive_terrain_upload(now)
 
@@ -1129,29 +1157,48 @@ class MavlinkLink(QThread):
                         and getattr(msg, "mission_type", 0)
                         != self.MISSION_TYPES[self._mission_kind]):
                     continue
+                # Read once: a Clear can empty it from the window's thread.
+                pending = self._mission_pending
+                if self._mission_state is not None and pending is None:
+                    continue
                 if self._mission_state == "awaiting_clear_ack":
                     # Whatever the clear result, proceed to upload - clearing
                     # an already-empty mission can ACK oddly on some
                     # firmware and shouldn't block a fresh upload.
-                    self._mission_state = "uploading"
-                    self._mission_deadline = time.time() + MISSION_STEP_TIMEOUT_S
                     with self._send_lock:
+                        if self._mission_state != "awaiting_clear_ack":
+                            continue
+                        self._mission_state = "uploading"
+                        self._mission_deadline = time.time() + MISSION_STEP_TIMEOUT_S
+                        if (self._mission_kind == "fence" and msg.type
+                                == mavutil.mavlink.MAV_MISSION_ACCEPTED):
+                            self.fence_wiped = True
                         self.master.mav.mission_count_send(
                             self.master.target_system,
                             self.master.target_component,
-                            len(self._mission_pending),
+                            len(pending),
                             **self._mission_type_kwargs(),
                         )
                 elif self._mission_state == "uploading":
                     if (msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED
+                            and not self._mission_all_sent):
+                        # Not about this upload: the aircraft accepts a list
+                        # only once it has the last item, and it has not
+                        # been given that yet. Change Altitude draws the
+                        # same message, and taken as the end it started AUTO
+                        # on the few waypoints that had arrived.
+                        continue
+                    if (msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED
                             and self._mission_kind == "fence"):
                         # A fence has no home placeholder to discount, and
                         # nothing to start: it simply exists once accepted.
+                        self.fence_wiped = False
                         self.command_feedback.emit(
-                            f"Fence uploaded ({len(self._mission_pending)} corners)")
+                            f"Fence uploaded ({len(pending)} corners)")
                         self.fence_uploaded.emit()
                     elif msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED:
-                        n_real_waypoints = len(self._mission_pending) - 1  # exclude home placeholder
+                        n_real_waypoints = len(pending) - 1  # exclude home placeholder
+                        self._mission_aboard = [(p[0], p[1]) for p in pending]
                         self.mission_uploaded.emit()
                         if self._mission_restart:
                             self.command_feedback.emit(
@@ -1204,13 +1251,15 @@ class MavlinkLink(QThread):
 
             elif mtype in ("MISSION_REQUEST_INT", "MISSION_REQUEST"):
                 # ArduPilot may use either depending on version - handle both.
+                # Read once: a Clear can empty it from the window's thread.
+                pending = self._mission_pending
                 if (
                     self._mission_state == "uploading"
-                    and self._mission_pending is not None
-                    and msg.seq < len(self._mission_pending)
+                    and pending is not None
+                    and msg.seq < len(pending)
                     and getattr(msg, "mission_type", 0) == self.MISSION_TYPES[self._mission_kind]
                 ):
-                    item = self._mission_pending[msg.seq]
+                    item = pending[msg.seq]
                     lat, lon, alt = item[0], item[1], item[2]
                     wp_cmd = item[3] if len(item) >= 4 else "WAYPOINT"
                     wp_frame = (item[4] if len(item) >= 5
@@ -1231,7 +1280,7 @@ class MavlinkLink(QThread):
                                 mavutil.mavlink.MAV_FRAME_GLOBAL,
                                 mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION,
                                 0, 1,
-                                float(len(self._mission_pending)),
+                                float(len(pending)),
                                 0, 0, 0,
                                 int(lat * 1e7),
                                 int(lon * 1e7),
@@ -1257,6 +1306,8 @@ class MavlinkLink(QThread):
                                 int(lon * 1e7),
                                 float(alt),
                             )
+                    if msg.seq == len(pending) - 1:
+                        self._mission_all_sent = True
 
             elif mtype == "STATUSTEXT":
                 text = msg.text
@@ -1286,6 +1337,8 @@ class MavlinkLink(QThread):
                     self._clear_mode_request()
                     self.command_feedback.emit(
                         f"The aircraft refused {wanted} ({result_name}).")
+                if msg.command == mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE:
+                    self._on_fence_enforce_ack(msg.result)
                 if msg.command == mavutil.mavlink.MAV_CMD_DO_SET_HOME:
                     accepted = (msg.result
                                 == mavutil.mavlink.MAV_RESULT_ACCEPTED)
@@ -1343,11 +1396,26 @@ class MavlinkLink(QThread):
                     self._trim_throttle = float(msg.param_value)
                     self.trim_throttle_update.emit(self._trim_throttle)
                 elif name.startswith("FENCE_"):
+                    before = self._fence_params.get(name)
+                    if (name == "FENCE_TYPE" and before is not None
+                            and not int(before) & self.FENCE_TYPE_POLYGON_BIT
+                            and int(msg.param_value) & self.FENCE_TYPE_POLYGON_BIT
+                            and self._fence_params.get("FENCE_ENABLE")):
+                        self._fence_polygon_late = True
                     self._fence_params[name] = float(msg.param_value)
                     if name == "FENCE_ENABLE":
                         self._fence_confirm_deadline = None
-                        self.fence_enabled_update.emit(
-                            bool(int(msg.param_value)))
+                        if not int(msg.param_value):
+                            # Off, so turning it on again takes in every
+                            # type, the polygon with them.
+                            self._fence_enforce_needed = False
+                            self._fence_polygon_late = False
+                        if not self._fence_enforce_needed:
+                            # Not "on" while the polygon itself is still
+                            # being asked for: _on_fence_enforce_ack says
+                            # that, once the aircraft has.
+                            self.fence_enabled_update.emit(
+                                bool(int(msg.param_value)))
                     if (name == "FENCE_TYPE"
                             and self._fence_enable_pending is not None):
                         # The answer an enable was waiting for.
@@ -1551,6 +1619,8 @@ class MavlinkLink(QThread):
                 # and recovers, so it is a poor proxy. -1 means the
                 # autopilot has no current sensor, so there is nothing to
                 # report rather than a misleading zero.
+                if not self._is_flight_battery(msg):
+                    continue
                 consumed = getattr(msg, "current_consumed", -1)
                 if consumed >= 0:
                     self.status_update.emit(
@@ -1662,6 +1732,9 @@ class MavlinkLink(QThread):
                                 "the ground and wait for this to fill in "
                                 "before arming." % missing)
                 elif self._was_armed and not armed:
+                    # Landed in AUTO, the aircraft still remembers where it
+                    # had got to. The next flight does not go on from there.
+                    self._mission_aboard = None
                     # Back on the ground: let it try again from scratch,
                     # including after it had given up, and take the
                     # message down so the readout speaks for itself.
@@ -2288,6 +2361,7 @@ class MavlinkLink(QThread):
                 or self._param_active or bool(self._param_writes)
                 or self._fence_enable_pending is not None
                 or self._fence_confirm_deadline is not None
+                or bool(self._fence_enforce_tries)
                 or self._terrain_upload is not None)
 
     def _choose_link(self, now):
@@ -2882,20 +2956,20 @@ class MavlinkLink(QThread):
         """
         if self.master is None:
             self.command_feedback.emit("Not connected - can't upload fence")
-            return
+            return False
         if len(vertices) < 3:
             self.command_feedback.emit(
                 "A fence needs at least three corners")
-            return
+            return False
         if not self._mission_type_supported():
             self.command_feedback.emit(
                 "This link is MAVLink 1, which cannot carry a fence - "
                 "the corners would be uploaded as waypoints and would "
                 "replace the mission. Refusing.")
-            return
+            return False
         if self._mission_state is not None:
             self.command_feedback.emit("An upload is already in progress")
-            return
+            return False
 
         # No home placeholder here - that is a flight-plan convention, and
         # a fence's first item is a real corner.
@@ -2904,6 +2978,7 @@ class MavlinkLink(QThread):
             # must not top its own allowance back up.
             self._fence_retry_left = self.FENCE_UPLOAD_RETRIES
             self._fence_retry_points = list(vertices)
+        self._mission_all_sent = False
         self._mission_pending = [(lat, lon, 0.0) for lat, lon in vertices]
         self._mission_kind = "fence"
         self._mission_restart = False
@@ -2925,6 +3000,24 @@ class MavlinkLink(QThread):
             self._mission_kind = "mission"
             self.command_feedback.emit(f"Fence upload failed: {e}")
             self.fence_failed.emit(str(e))
+            return False
+        return True
+
+    def cancel_fence_upload(self):
+        """Drop a fence that is still on its way: the pilot cleared it.
+
+        Left running it was accepted a moment later and switched on, with
+        nothing on the map to show for it. True if there was one to drop.
+        """
+        with self._send_lock:
+            self._fence_retry_left = 0
+            if self._mission_state is None or self._mission_kind != "fence":
+                return False
+            self._mission_state = None
+            self._mission_pending = None
+            self._mission_deadline = None
+            self._mission_kind = "mission"
+            return True
 
     def set_fence_enabled(self, on: bool):
         """Turn the fence on or off, and make sure it is a fence.
@@ -2939,6 +3032,14 @@ class MavlinkLink(QThread):
         if self.master is None:
             self.command_feedback.emit("Not connected - can't change the fence")
             return
+        if not on:
+            # An enable still waiting for FENCE_TYPE would otherwise switch
+            # it back on when the answer came.
+            self._fence_enable_pending = None
+            self._fence_read_retry = None
+            with self._send_lock:
+                self._fence_enforce_tries = 0
+                self._fence_enforce_needed = False
         if on and self._fence_params.get("FENCE_TYPE") is None:
             # Ask what the mask holds and finish the job when the answer
             # arrives, rather than writing the polygon bit over the top of
@@ -2956,6 +3057,13 @@ class MavlinkLink(QThread):
         """Write the fence parameters and wait to be told they took."""
         if self.master is None:
             return
+        if on and self._fence_params.get("FENCE_ENABLE"):
+            # Already on, for an altitude or circle fence, and the polygon
+            # new to it: see _drive_fence_enforce.
+            had = self._fence_params.get("FENCE_TYPE")
+            if (had is None or self._fence_polygon_late
+                    or not int(had) & self.FENCE_TYPE_POLYGON_BIT):
+                self._fence_enforce_needed = True
         try:
             with self._send_lock:
                 if on:
@@ -2966,6 +3074,10 @@ class MavlinkLink(QThread):
                     self._set_param(b"FENCE_ACTION",
                                     float(self.FENCE_ACTION_RTL))
                 self._set_param(b"FENCE_ENABLE", 1.0 if on else 0.0)
+            if on and self._fence_enforce_needed:
+                # After the writes: the command counts on FENCE_TYPE.
+                self._fence_enforce_next = 0.0
+                self._fence_enforce_tries = self.FENCE_ENFORCE_TRIES
             # Deliberately not "Fence enabled" - nothing has confirmed it
             # yet, and saying so before the aircraft agrees is how a lost
             # PARAM_SET becomes a fence the pilot thinks is protecting them.
@@ -2976,6 +3088,63 @@ class MavlinkLink(QThread):
         except Exception as e:
             self._fence_confirm_deadline = None
             self.command_feedback.emit(f"Failed to change the fence: {e}")
+
+    # ArduPlane up to 4.7.3 works out which fences it enforces only when
+    # FENCE_ENABLE changes. With one already on - an altitude fence, say -
+    # writing FENCE_ENABLE=1 again changes nothing, and a polygon added to
+    # FENCE_TYPE was stored and never enforced: the map said armed and the
+    # aircraft flew straight through it. MAV_CMD_DO_FENCE_ENABLE switches
+    # the polygon on by itself. Turning FENCE_ENABLE off and on would do it
+    # too, but one lost packet between the two would leave the aircraft
+    # without the fence it had.
+    FENCE_ENFORCE_TRIES = 5
+    FENCE_ENFORCE_EVERY_S = 1.5
+
+    def _drive_fence_enforce(self, now):
+        """Ask for the polygon to be enforced until the aircraft agrees."""
+        if not self._fence_enforce_tries or self.master is None:
+            return
+        if now < self._fence_enforce_next:
+            return
+        if self._fence_enforce_tries == 1:
+            self._fence_not_enforced()
+            return
+        held = self._fence_params.get("FENCE_TYPE")
+        try:
+            with self._send_lock:
+                if not self._fence_enforce_tries:
+                    return      # switched off a moment ago
+                self._fence_enforce_tries -= 1
+                self._fence_enforce_next = now + self.FENCE_ENFORCE_EVERY_S
+                if held is not None and not int(held) & self.FENCE_TYPE_POLYGON_BIT:
+                    # That write has not been echoed, and without it the
+                    # command below is refused.
+                    self._set_param(b"FENCE_TYPE", float(
+                        int(held) | self.FENCE_TYPE_POLYGON_BIT))
+                self.master.mav.command_long_send(
+                    self.master.target_system, self.master.target_component,
+                    mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE, 0,
+                    1, self.FENCE_TYPE_POLYGON_BIT, 0, 0, 0, 0, 0)
+        except Exception:
+            pass
+
+    def _on_fence_enforce_ack(self, result):
+        """The aircraft's answer to _drive_fence_enforce."""
+        if not self._fence_enforce_tries:
+            return
+        if result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
+            self._fence_enforce_tries = 0
+            self._fence_enforce_needed = False
+            self._fence_polygon_late = False
+            self.fence_enabled_update.emit(True)
+        # Anything else is asked again: the corners may still be settling
+        # in, and the last try says so if it never comes right.
+
+    def _fence_not_enforced(self):
+        self._fence_enforce_tries = 0
+        self.command_feedback.emit(
+            "The aircraft did not confirm the polygon fence - do not rely "
+            "on it.")
 
     def _set_param(self, name: bytes, value: float):
         """One PARAM_SET. Caller holds the send lock."""
@@ -3143,6 +3312,72 @@ class MavlinkLink(QThread):
                         self.master.target_component, name, -1)
         except Exception:
             pass
+
+    # A few more tries at the reads made on connecting that something on
+    # screen depends on, then no more: an aircraft without a battery monitor
+    # never answers for a battery.
+    LIMITS_TRIES = 5
+    LIMITS_EVERY_S = 3.0
+
+    def _ask_limits_again(self, now):
+        """Repeat the reads made on connecting that were never answered.
+
+        Each was asked for once. One packet lost, and the reserve was taken
+        as nothing for the rest of the session - Home Reach saying OK where
+        the answer was NO - or the capacity stayed unknown, or the Terrain
+        Follow button stayed dark over an aircraft that had it on, or a
+        fence already on was not known to be, and a polygon added to it was
+        drawn as armed and never enforced. Reads only, and none at all on a
+        link that answered.
+        """
+        if not self._limits_tries or now < self._limits_next:
+            return
+        missing = [name for name in ("BATT_CAPACITY", "BATT_LOW_MAH")
+                   if name not in self._batt_params]
+        if self._terrain_follow is None:
+            missing.append("TERRAIN_FOLLOW")
+        if (self._fence_enable_pending is None
+                and self._fence_confirm_deadline is None):
+            # Not in the middle of changing it: that brings its own answers.
+            missing += [name for name in ("FENCE_ENABLE", "FENCE_TYPE")
+                        if name not in self._fence_params]
+        if not missing or self.master is None:
+            self._limits_tries = 0
+            return
+        self._limits_tries -= 1
+        self._limits_next = now + self.LIMITS_EVERY_S
+        try:
+            with self._send_lock:
+                for name in missing:
+                    self.master.mav.param_request_read_send(
+                        self.master.target_system,
+                        self.master.target_component, name.encode(), -1)
+        except Exception:
+            pass
+
+    def _is_flight_battery(self, msg):
+        """Whether this BATTERY_STATUS is the one everything else describes.
+
+        An aircraft with two battery monitors reports them in turn, told
+        apart only by id, and BATT_CAPACITY, BATT_LOW_MAH and SYS_STATUS are
+        all about the first. Read as one pack, Home Reach averaged the two
+        and said OK where the answer was NO.
+
+        The first with a current sensor, that is: where only the second has
+        one, its figures go on being shown as they always were. A battery
+        other than the first is believed once it has come round again
+        without a better one turning up in between.
+        """
+        this = int(getattr(msg, "id", 0))
+        seen = self._batteries.setdefault(this, [0, False])
+        seen[0] += 1
+        seen[1] = getattr(msg, "current_consumed", -1) >= 0
+        if this == 0:
+            return True
+        if any(other < this and has_current
+               for other, (_n, has_current) in self._batteries.items()):
+            return False
+        return seen[0] >= 2
 
     def _request_trim_throttle(self):
         """The cruise power the airframe was trimmed for.
@@ -3721,8 +3956,12 @@ class MavlinkLink(QThread):
         """
         if not self._param_active:
             return
-        self._stop_param_ftp()
+        # Before the transfer is stopped, not after: ending it calls back
+        # as if the aircraft had refused the file, and while this still
+        # said a read was running that asked for the whole list instead -
+        # over a thousand messages, on Cancel or at take-off.
         self._param_active = False
+        self._stop_param_ftp()
         self._param_quiet_at = None
         self.command_feedback.emit(
             "Stopped reading parameters at %d" % len(self._params))
@@ -4092,16 +4331,18 @@ class MavlinkLink(QThread):
         MISSION_REQUEST_INT/MISSION_REQUEST handlers in run()) - clear any
         existing mission, upload the new one item-by-item as the vehicle
         requests each one, then start it.
+
+        True if the upload was started, False if it was refused.
         """
         if self.master is None:
             self.command_feedback.emit("Not connected - can't upload mission")
-            return
+            return False
         if not waypoints:
             self.command_feedback.emit("No waypoints to upload")
-            return
+            return False
         if self._mission_state is not None:
             self.command_feedback.emit("A mission upload is already in progress")
-            return
+            return False
 
         # ArduPilot convention (which Mission Planner also follows): mission
         # item 0 is treated as a home/reference placeholder, not the first
@@ -4136,6 +4377,7 @@ class MavlinkLink(QThread):
                 alt = float(alt_relative_m)
             resolved.append((wp[0], wp[1], alt, str(cmd).upper(),
                              str(frame).upper()))
+        self._mission_all_sent = False
         # Item 0 keeps the frame it has always had. It is a placeholder the
         # vehicle reads as home and never flies to, and the one thing that
         # must not become interesting.
@@ -4144,8 +4386,25 @@ class MavlinkLink(QThread):
         # An update to a mission already flying must not send the aircraft
         # back to waypoint 1 - it carries on from wherever it is and picks
         # up the new altitudes on the legs it hasn't flown yet.
+        #
+        # In AUTO the aircraft refuses the clear and keeps its place. In
+        # any other mode it obeys, and forgets which waypoint it had
+        # reached: updated from LOITER, AUTO then flew back to waypoint 1,
+        # under a line saying "continuing on the current leg". So there the
+        # clear is left out - the new count replaces the list by itself.
+        # Flying only: on the ground there is no leg to go on with, and the
+        # clear is what makes the next flight begin at waypoint 1. And only
+        # the mission it accepted during this flight or before it: a Start
+        # that was refused or never got there leaves the place it remembers
+        # in the mission before, and a landing leaves it in the last flight.
+        if restart:
+            self._mission_aboard = None
+        keep_place = (not restart and self._was_armed
+                      and self._vehicle_mode not in (None, "AUTO")
+                      and self._mission_aboard
+                      == [(p[0], p[1]) for p in self._mission_pending])
         self._mission_restart = restart
-        self._mission_state = "awaiting_clear_ack"
+        self._mission_state = "uploading" if keep_place else "awaiting_clear_ack"
         self._mission_deadline = time.time() + MISSION_STEP_TIMEOUT_S
         self.command_feedback.emit(
             f"{'Uploading' if restart else 'Updating'} "
@@ -4153,16 +4412,26 @@ class MavlinkLink(QThread):
         )
         try:
             with self._send_lock:
-                self.master.mav.mission_clear_all_send(
-                    self.master.target_system,
-                    self.master.target_component,
-                    **self._mission_type_kwargs(),
-                )
+                if keep_place:
+                    self.master.mav.mission_count_send(
+                        self.master.target_system,
+                        self.master.target_component,
+                        len(self._mission_pending),
+                        **self._mission_type_kwargs(),
+                    )
+                else:
+                    self.master.mav.mission_clear_all_send(
+                        self.master.target_system,
+                        self.master.target_component,
+                        **self._mission_type_kwargs(),
+                    )
         except Exception as e:
             self._mission_state = None
             self._mission_pending = None
             self._mission_deadline = None
             self.command_feedback.emit(f"Failed to start mission upload: {e}")
+            return False
+        return True
 
     def clear_mission(self):
         """
@@ -4185,9 +4454,21 @@ class MavlinkLink(QThread):
         if self.master is None:
             self.command_feedback.emit("Not connected - can't clear mission")
             return
-        self._mission_state = None
-        self._mission_pending = None
-        self._mission_deadline = None
+        with self._send_lock:
+            fence_stopped = (self._mission_state is not None
+                             and self._mission_kind == "fence")
+            self._mission_state = None
+            self._mission_pending = None
+            self._mission_deadline = None
+            # Back to missions, as everything else that ends an upload does.
+            # Left at "fence", the next Start Mission was sent to the
+            # aircraft as a geofence through its waypoints, and switched on.
+            self._mission_kind = "mission"
+            self._mission_aboard = None
+            if fence_stopped:
+                self._fence_retry_left = 0
+        if fence_stopped:
+            self.fence_failed.emit("stopped by Clear")
         self.set_mode("LOITER")
         self._clear_mission_deadline = time.time() + 0.5
         self.command_feedback.emit("Switching to LOITER, then clearing mission...")

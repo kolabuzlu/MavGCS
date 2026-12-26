@@ -369,6 +369,7 @@ class Recorder:
         self.said = []
         self.warned = 0
         self.frame_told_to_map = None
+        self.kind_told = None
         self.link = object()
         self.map_view = self
         self.waypoint_panel = self
@@ -399,6 +400,9 @@ class Recorder:
     def set_waypoint_default_alt(self, alt):
         pass
 
+    def set_waypoint_kind(self, wp_id, cmd, alt):
+        self.kind_told = (wp_id, cmd, alt)
+
     def clear_target(self):
         pass
 
@@ -412,14 +416,14 @@ class Recorder:
         pass
 
 
-def start_mission(answer, queue=None):
+def start_mission(answer, queue=None, landing_alt=None):
     """Press Start Mission and answer the dialog with `answer`."""
     queue = queue if queue is not None else [
         {"id": 1, "lat": 40.1, "lon": 29.1, "alt": None, "cmd": "WAYPOINT",
          "frame": "RELATIVE"},
         {"id": 2, "lat": 40.2, "lon": 29.2, "alt": 150.0, "cmd": "WAYPOINT",
          "frame": "RELATIVE"},
-        {"id": 3, "lat": 40.3, "lon": 29.3, "alt": None, "cmd": "LAND",
+        {"id": 3, "lat": 40.3, "lon": 29.3, "alt": landing_alt, "cmd": "LAND",
          "frame": "RELATIVE"},
     ]
     window = Recorder(queue)
@@ -554,7 +558,8 @@ note("RTL leaves every waypoint an ordinary one",
      [wp[3] for wp in sent] == ["WAYPOINT", "WAYPOINT", "LAND"],
      [wp[3] for wp in sent])
 
-window, queue = start_mission((120.0, "RELATIVE", "LOITER", True))
+window, queue = start_mission((120.0, "RELATIVE", "LOITER", True),
+                              landing_alt=0.0)
 sent = window.uploaded[0][0]
 note("loiter rewrites the last waypoint",
      sent[-1][3] == "LOITER", sent[-1][3])
@@ -566,6 +571,16 @@ note("and only the last one",
 # aeroplane on the ground now keeps it in the air indefinitely.
 note("overwriting a landing is said out loud",
      any("no longer lands" in t for t in window.said), window.said)
+# Its altitude was where it would have touched down. Kept, the aircraft
+# circled at 0 m: with Absolute altitudes the simulated one flew into the
+# ground (review of V2.5.4, 2026-12-26).
+note("and it circles at the mission's altitude, not on the ground",
+     sent[-1][2] is None and queue[-1]["alt"] == 120.0,
+     "%s, then %s" % (sent[-1][2], queue[-1]["alt"]))
+note("which the marker on the map is told",
+     window.kind_told == (3, "LOITER", 120.0), str(window.kind_told))
+note("and the pilot",
+     any("a loiter at 120 m" in t for t in window.said), window.said)
 note("and the loiter itself is announced",
      any("circle waypoint 3" in t for t in window.said), window.said)
 note("the ending is remembered for the next mission",
@@ -580,6 +595,8 @@ window, queue = start_mission((120.0, "RELATIVE", "LOITER", True), single)
 sent = window.uploaded[0][0]
 note("a single waypoint becomes the loiter itself",
      len(sent) == 1 and sent[0][3] == "LOITER", [wp[3] for wp in sent])
+note("and one that was no landing keeps its own altitude",
+     sent[0][2] == 90.0, sent[0][2])
 
 # A landing that is NOT last is not touched by the ending at all.
 mixed = [{"id": 1, "lat": 40.1, "lon": 29.1, "alt": None, "cmd": "LAND",

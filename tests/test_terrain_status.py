@@ -115,5 +115,27 @@ except Exception as exc:
     note("a broken listener is survived", False, repr(exc))
 
 print("")
+print("4. a download that fails says so, by itself")
+
+# The end of the download was reported before the failure was written down,
+# so "failed - retrying" was never sent, only an empty line (review of
+# V2.5.4, 2026-12-26). The real fetch, with no network under it.
+from fake_tiles import FakeStore
+
+with FakeStore(otherwise="down"):
+    said = []
+    q = tp.TerrainProvider(on_status=said.append)
+    note("there is no ground without a network",
+         q.elevation(39.5, 32.5) is None)
+    note("and the last word is that it failed and will be tried again",
+         "failed - retrying" in str(said[-1] if said else None), repr(said))
+with FakeStore() as store:
+    store.put(30, 39, 32, lambda lats, _lons: 900.0 + 0.0 * lats)
+    said = []
+    q = tp.TerrainProvider(on_status=said.append)
+    note("one that works ends with nothing to report, as before",
+         q.elevation(39.5, 32.5) is not None and said[-1] is None, repr(said))
+
+print("")
 print("FAILED: %s" % ", ".join(fails) if fails else "all passed")
 sys.exit(1 if fails else 0)

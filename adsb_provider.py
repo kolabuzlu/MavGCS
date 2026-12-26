@@ -22,6 +22,7 @@ rather than an error. Their JSON differs slightly (`aircraft` vs `ac`),
 so each has its own small parser.
 """
 
+import http.client
 import json
 import threading
 import time
@@ -39,6 +40,10 @@ POLL_INTERVAL_S = 5.0
 REQUEST_TIMEOUT_S = 6
 # How long to stop querying a provider after it fails (see _poll).
 PROVIDER_COOLDOWN_S = 120
+# How long the contacts stay up with no feed answering. Three polls: long
+# enough to sit out one lost reply, short enough that an aircraft which has
+# moved a couple of kilometres since is not still drawn where it was.
+CONTACTS_STALE_S = 15.0
 
 
 def _parse_adsbfi(data):
@@ -87,6 +92,9 @@ class AdsbWorker(QThread):
         self._center = None  # (lat, lon) - the map's centre, not the vehicle's
         self._wake = threading.Event()
         self._provider_retry_at = {}  # provider name -> time.time() before which to skip it
+        # When a feed last answered with the contacts now on the map, or
+        # None while there are none up.
+        self._answered_at = None
 
     def set_enabled(self, enabled: bool):
         with self._lock:
@@ -116,6 +124,7 @@ class AdsbWorker(QThread):
         # receivers pick up, so the union is meaningfully larger than any
         # single feed, and it keeps working when one of them is down.
         merged = {}
+        answered = False
         for name, template, parser in PROVIDERS:
             # Skip a provider that recently failed. urlopen's timeout does
             # NOT bound DNS/TLS connect retries - a dead adsb.lol was
@@ -131,7 +140,15 @@ class AdsbWorker(QThread):
                 req = urllib.request.Request(url, headers={"User-Agent": "MavGCS"})
                 with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
                     data = json.loads(resp.read())
-            except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
+                if not isinstance(data, dict):
+                    raise ValueError("not an ADS-B reply")
+                contacts = [ac for ac in parser(data) if isinstance(ac, dict)]
+            except (urllib.error.URLError, urllib.error.HTTPError, OSError,
+                    http.client.HTTPException, ValueError, TypeError):
+                # HTTPException is a reply cut off half-way, which is not an
+                # OSError: it used to end this thread, and the traffic with
+                # it, until MavGCS was restarted.
+                #
                 # These feeds are community-run and individually flaky
                 # (adsb.lol was timing out for days during development, and
                 # shows as failed in KiteGCS too) - park it briefly and let
@@ -140,7 +157,7 @@ class AdsbWorker(QThread):
                 continue
 
             self._provider_retry_at.pop(name, None)
-            for ac in parser(data):
+            for ac in contacts:
                 if not isinstance(ac.get("lat"), (int, float)):
                     continue
                 if not isinstance(ac.get("lon"), (int, float)):
@@ -150,7 +167,8 @@ class AdsbWorker(QThread):
                 # worth drawing on a flight map.
                 if ac.get("alt_baro") == "ground":
                     continue
-                key = ac.get("hex") or f"{ac.get('flight')}:{ac['lat']}:{ac['lon']}"
+                key = str(ac.get("hex")
+                          or f"{ac.get('flight')}:{ac['lat']}:{ac['lon']}")
                 if key in merged:
                     continue
                 # baro_rate/geom_rate are ft/min; gs is knots; alt_baro is
@@ -160,7 +178,7 @@ class AdsbWorker(QThread):
                     vert = ac.get("geom_rate")
                 merged[key] = {
                     "hex": ac.get("hex"),
-                    "flight": (ac.get("flight") or "").strip(),
+                    "flight": str(ac.get("flight") or "").strip(),
                     "lat": ac.get("lat"),
                     "lon": ac.get("lon"),
                     "alt_baro": ac.get("alt_baro"),
@@ -190,7 +208,17 @@ class AdsbWorker(QThread):
                 still_wanted = self._enabled
             if not still_wanted:
                 return
+            answered = True
+            self._answered_at = time.monotonic()
             self.contacts_ready.emit(list(merged.values()))
+
+        # Every feed is failing or waiting out its cooldown, so nothing has
+        # moved the contacts already drawn. Left up they sat frozen for two
+        # minutes and more, looking like live traffic.
+        if (not answered and self._answered_at is not None
+                and time.monotonic() - self._answered_at >= CONTACTS_STALE_S):
+            self._answered_at = None
+            self.contacts_ready.emit([])
 
     def stop(self):
         # urlopen's timeout doesn't bound DNS/TLS connect retries (a dead

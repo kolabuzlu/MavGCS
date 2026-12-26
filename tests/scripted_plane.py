@@ -1,0 +1,181 @@
+"""An ArduPlane that answers as ArduPlane does, without a network.
+
+Not a test itself (run_all.py runs test_*.py only). It stands where the
+connection stands, so the real MavlinkLink runs its real loop against it:
+every frame the link sends is encoded and decoded by pymavlink, and every
+answer comes back the same way.
+
+What it copies was read in ArduPilot's own source (ArduPlane-stable, 4.7.3)
+and checked against ArduPlane SITL, 2026-12-26:
+
+- MISSION_CLEAR_ALL is refused while armed and flying the mission in AUTO.
+  Anywhere else it is obeyed, and with the list goes the place in it
+  (AP_Mission::clear). MISSION_COUNT keeps the place.
+- A mission item with current=3 is Change Altitude, and draws a MISSION_ACK
+  like the one that ends an upload.
+- FENCE_TYPE is read into what is enforced only when FENCE_ENABLE changes
+  (AC_Fence::update). MAV_CMD_DO_FENCE_ENABLE adds the types it names.
+"""
+
+import collections
+import os
+import threading
+import time
+
+os.environ.setdefault("MAVLINK20", "1")
+
+from pymavlink import mavutil
+
+M = mavutil.mavlink
+AUTO, LOITER = 10, 12
+POLYGON = 4
+
+
+class Plane:
+    """The aircraft and the wire to it, in one: MavlinkLink's `master`."""
+
+    def __init__(self, **params):
+        self.params = dict({"FENCE_ENABLE": 0.0, "FENCE_TYPE": 4.0,
+                            "FENCE_ACTION": 1.0, "BATT_CAPACITY": 5000.0,
+                            "BATT_LOW_MAH": 1500.0, "TERRAIN_FOLLOW": 0.0},
+                           **params)
+        self.lose_reads = {}        # name -> how many reads go unanswered
+        self.mode = LOITER
+        self.armed = True
+        self.items = {0: [], 1: []}     # mission type -> the list held
+        self.place = 0                  # the waypoint being flown to
+        self.coming = None              # an upload: [type, count, items]
+        self.stop_asking_at = None      # stall an upload at this item
+        self.enforced = self._from_type() if self.params["FENCE_ENABLE"] else 0
+        self.heard = []                 # what the link sent
+        self.target_system = self.target_component = 0
+        self.mav = M.MAVLink(self, srcSystem=255, srcComponent=190)
+        self._ears = M.MAVLink(None)
+        self._mouth = M.MAVLink(None, srcSystem=1, srcComponent=1)
+        self._back = M.MAVLink(None)
+        self._queue = collections.deque()
+        self._ready = threading.Condition()
+        self.say(self._heartbeat())
+
+    def _from_type(self):
+        return int(self.params["FENCE_TYPE"]) & ~8
+
+    def _heartbeat(self):
+        return M.MAVLink_heartbeat_message(
+            M.MAV_TYPE_FIXED_WING, M.MAV_AUTOPILOT_ARDUPILOTMEGA,
+            M.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+            | (M.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0),
+            self.mode, M.MAV_STATE_ACTIVE, 3)
+
+    # ---- the wire ------------------------------------------------------
+    def say(self, msg):
+        for got in self._back.parse_buffer(msg.pack(self._mouth)) or []:
+            with self._ready:
+                self._queue.append(got)
+                self._ready.notify()
+
+    def write(self, data):
+        for msg in self._ears.parse_buffer(bytes(data)) or []:
+            self.heard.append(msg)
+            self._obey(msg)
+
+    def recv_match(self, type=None, blocking=False, timeout=None, **_k):
+        end = time.time() + min(timeout or 0.0, 0.05)
+        with self._ready:
+            while True:
+                while self._queue:
+                    msg = self._queue.popleft()
+                    if type is None or msg.get_type() == type:
+                        return msg
+                left = end - time.time()
+                if left <= 0:
+                    return None
+                self._ready.wait(left)
+
+    def close(self):
+        pass
+
+    # ---- the aircraft -----------------------------------------------------
+    def report(self, mode=None, armed=None):
+        if mode is not None:
+            self.mode = mode
+        if armed is not None:
+            self.armed = armed
+        self.say(self._heartbeat())
+
+    def _ask(self, seq):
+        if self.stop_asking_at == seq:
+            return
+        self.say(M.MAVLink_mission_request_message(255, 190, seq,
+                                                   self.coming[0]))
+
+    def carry_on(self):
+        """Let a stalled upload go on from where it stopped."""
+        seq, self.stop_asking_at = self.stop_asking_at, None
+        self._ask(seq)
+
+    def _ack(self, result, kind):
+        self.say(M.MAVLink_mission_ack_message(255, 190, result, kind))
+
+    def _obey(self, msg):
+        t = msg.get_type()
+        if t == "PARAM_REQUEST_READ":
+            name = msg.param_id
+            if self.lose_reads.get(name, 0) > 0:
+                self.lose_reads[name] -= 1
+            elif name in self.params:
+                self._tell(name)
+        elif t == "PARAM_SET":
+            was = self.params.get(msg.param_id)
+            self.params[msg.param_id] = msg.param_value
+            if msg.param_id == "FENCE_ENABLE" and was != msg.param_value:
+                self.enforced = self._from_type() if msg.param_value else 0
+            self._tell(msg.param_id)
+        elif t == "MISSION_CLEAR_ALL":
+            self.coming = None
+            if msg.mission_type == 0 and self.armed and self.mode == AUTO:
+                self._ack(M.MAV_MISSION_ERROR, 0)
+                return
+            self.items[msg.mission_type] = []
+            if msg.mission_type == 0:
+                self.place = 0
+            self._ack(M.MAV_MISSION_ACCEPTED, msg.mission_type)
+        elif t == "MISSION_COUNT":
+            self.coming = [msg.mission_type, msg.count, []]
+            self._ask(0)
+        elif t in ("MISSION_ITEM", "MISSION_ITEM_INT") and msg.current == 3:
+            self._ack(M.MAV_MISSION_ACCEPTED, 0)
+        elif t == "MISSION_ITEM_INT" and self.coming is not None:
+            kind, count, got = self.coming
+            if msg.seq != len(got):
+                return
+            got.append(msg)
+            if len(got) < count:
+                self._ask(len(got))
+            else:
+                self.items[kind], self.coming = got, None
+                self._ack(M.MAV_MISSION_ACCEPTED, kind)
+        elif t == "MISSION_SET_CURRENT":
+            self.place = msg.seq
+        elif t == "COMMAND_LONG":
+            result = M.MAV_RESULT_ACCEPTED
+            if msg.command == M.MAV_CMD_DO_SET_MODE:
+                self.report(mode=int(msg.param2))
+            elif msg.command == M.MAV_CMD_DO_FENCE_ENABLE:
+                named = int(msg.param2) or 15
+                there = int(self.params["FENCE_TYPE"])
+                if not self.items[1]:
+                    there &= ~POLYGON
+                if there & named:
+                    self.enforced |= there & named
+                else:
+                    result = M.MAV_RESULT_FAILED
+            self.say(M.MAVLink_command_ack_message(msg.command, result))
+
+    def _tell(self, name):
+        self.say(M.MAVLink_param_value_message(
+            name.encode(), self.params[name], M.MAV_PARAM_TYPE_REAL32, 1, 0))
+
+    # ---- for the checks -----------------------------------------------------
+    def sent(self, *types):
+        return [m for m in self.heard if m.get_type() in types]

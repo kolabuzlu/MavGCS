@@ -19,6 +19,7 @@ a flight over.
 import hashlib
 import json
 import re
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -60,6 +61,31 @@ def is_newer(candidate, current) -> bool:
         # reason about is worse than staying quiet.
         return False
     return a > b
+
+
+def zip_for(assets, platform=None):
+    """The release zip made for this computer, or None.
+
+    Each release carries one for Windows and one for macOS, and GitHub lists
+    them by name - "macos" first. Taking the first zip gave every Windows
+    user the Mac one.
+
+    A zip naming the other system is never offered: no download, with the
+    release page a click away, is better than one that cannot run. Where no
+    zip names a system at all, as before V2.2.0, the first is the one.
+    """
+    platform = platform or sys.platform
+    zips = [a for a in assets or []
+            if (a.get("name") or "").lower().endswith(".zip")]
+    named = {"windows": [], "macos": []}
+    for a in zips:
+        for system, found in named.items():
+            if system in a["name"].lower():
+                found.append(a)
+    mine = {"win32": "windows", "darwin": "macos"}.get(platform)
+    if mine is not None and any(named.values()):
+        return named[mine][0] if named[mine] else None
+    return zips[0] if zips else None
 
 
 class UpdateChecker(QThread):
@@ -115,14 +141,9 @@ class UpdateChecker(QThread):
                                    "which isn't a version number."))
             return
 
-        # The Windows zip, if this release has one. A release with no asset
-        # is a valid state (source-only), not a failure.
-        asset = None
-        for a in data.get("assets") or []:
-            name = a.get("name") or ""
-            if name.lower().endswith(".zip"):
-                asset = a
-                break
+        # This computer's zip, if this release has one. A release with no
+        # asset is a valid state (source-only), not a failure.
+        asset = zip_for(data.get("assets"))
 
         digest = (asset or {}).get("digest") or ""
         sha = digest.split("sha256:", 1)[1] if digest.startswith("sha256:") else None
