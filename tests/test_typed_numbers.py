@@ -99,6 +99,15 @@ for region, name in (("en_GB", "English"), ("tr_TR", "Turkish")):
     thousand = "1,200" if region == "en_GB" else "1.200"
     got = pressed(panel.altitude_btn, thousand)
     note("%s is still twelve hundred" % thousand, got == [1200.0], got)
+    # A box that ends at 1000 takes no more than 1,20 of it. That went out
+    # as a mission at 1 m; it is 120, as it was up to V2.5.4.
+    for box in (app_main.MissionStartDialog(3, 45.0),
+                app_main.FlyToDialog(45.0)):
+        got = spun(box, thousand)
+        note("where 1000 is the most, %s is 120 and never 1" % thousand,
+             got == 120.0, got)
+        got = spun(box, thousand.replace("2", "0"))
+        note("and a thousand is a thousand", got == 1000.0, got)
     panel.set_last_alt(123.4)
     got = pressed(panel.altitude_btn, None)
     note("it opens on whole metres, and OK sends the height shown",

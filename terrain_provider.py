@@ -783,6 +783,7 @@ class VehicleTerrainWorker(QThread):
         self._where = None          # (lat, lon) asked for
         self._done = None           # (lat, lon) last answered
         self._next_at = 0.0
+        self._stopped_at = None
         self._provider = TerrainProvider()
 
     def set_position(self, lat, lon):
@@ -823,9 +824,20 @@ class VehicleTerrainWorker(QThread):
             if self._running:
                 self.ready.emit(where[0], where[1], elev)
 
-    def stop(self):
+    def wind_down(self):
+        """Look nothing more up. The time stop() waits starts now.
+
+        On a network that never answers, this and the radar are both stuck
+        in a request, and closing gave each its five seconds in turn.
+        """
         self._running = False
-        if not self.wait(5000):
+        if self._stopped_at is None:
+            self._stopped_at = time.monotonic()
+
+    def stop(self):
+        self.wind_down()
+        waited = time.monotonic() - self._stopped_at
+        if not self.wait(max(0, int(5000 - waited * 1000))):
             self.terminate()
             self.wait(1000)
 

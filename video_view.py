@@ -92,7 +92,6 @@ Two more decisions worth knowing:
 """
 
 import collections
-import ctypes
 import json
 import os
 import subprocess
@@ -171,25 +170,6 @@ TRANSPORTS = [(AUTO, None), ("TCP", "tcp"), ("UDP", "udp")]
 # the count of missed frames, one per read, took half an hour to say so. A
 # gap shorter than this can still end with the picture coming back.
 RTSP_SILENT_S = 29.0
-
-
-def _choose_udp_on_windows(udp):
-    """Pass a choice of UDP on to FFmpeg, on Windows.
-
-    Its DLL reads the environment through msvcrt, which keeps a copy of its
-    own from before this program started: what os.environ is given never
-    reaches it. TCP was asked for whichever transport was chosen. Only UDP is
-    passed on - without it FFmpeg is asked for TCP first, which is what Auto
-    and TCP have always done here.
-    """
-    if sys.platform != "win32":
-        return
-    try:
-        ctypes.CDLL("msvcrt")._putenv(
-            b"OPENCV_FFMPEG_CAPTURE_OPTIONS="
-            + (b"rtsp_transport;udp" if udp else b""))
-    except (OSError, AttributeError):
-        pass
 
 
 def _windows_devices():
@@ -375,7 +355,12 @@ class _Reader(QThread):
         if self._transport:
             opts.append("rtsp_transport;%s" % self._transport)
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "|".join(opts)
-        _choose_udp_on_windows(self._transport == "udp")
+        # On Windows none of this reaches FFmpeg: its DLL reads a copy of the
+        # environment made before the program started. It asks for TCP, and
+        # for UDP if the camera will not have it, whichever was chosen, and
+        # every camera set up here plays by that. Holding it to UDP lost the
+        # picture of those behind a router and those with TCP only (tried
+        # 2026-12-26), so it stays so.
         return cv2.VideoCapture(self._source, cv2.CAP_FFMPEG, params)
 
     def _why_not_open(self, cv2):

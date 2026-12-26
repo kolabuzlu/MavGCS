@@ -25,6 +25,11 @@ And these on V2.5.5:
    picture away.
 10. A waypoint typed as 82.5 m was labelled 83m on the map, though it was
     sent, and flown, as 82.5.
+
+And this one between V2.5.5 and the version after it:
+
+11. The compass did not turn until the aircraft had a position, and stood
+    still at the heading of the one connected before.
 """
 
 import os
@@ -347,6 +352,93 @@ for typed, want in (("82,5", 82.5), ("82.5", 82.5), ("120m", 120),
        " trApplyScale()" % typed)
     note("scale typed as %s: %g m" % (typed.strip(), want),
          js("trScaleM") == want, js("trScaleM"))
+
+print("")
+print("11. the compass of an aircraft with no position yet")
+page = QJSEngine()
+page.installExtensions(QJSEngine.Extension.ConsoleExtension)
+
+
+def on_page(code):
+    r = page.evaluate(code)
+    assert not r.isError(), "%s in %s" % (r.toString(), code[:200])
+    return r.toVariant()
+
+
+on_page('''
+var clock = 1000, shown = null, places = [], followDrone = false,
+    haveCentered = false, trackCourse = -1, currentCourse = 0,
+    animCourseFrom = 0, animCourseTo = 0, lastMarkerDeg = null, rotWrites = 0,
+    lastOverlayMs = -1e9, OVERLAY_INTERVAL_MS = 33, animDuration = 450,
+    marker = null, animFrom = null, animTo = null, animStartTime = 0,
+    overlaysSettled = false, animHeadingFrom = 0, animHeadingTo = 0,
+    currentHeading = 0, noseOnly = false, weatherEnabled = false,
+    droneIcon = null, map = {};
+var performance = {now: function () { return clock; }};
+var L = {marker: function (at) {
+    return {at: at, addTo: function () { return this; },
+            getLatLng: function () { return {lat: this.at[0], lng: this.at[1]}; },
+            setLatLng: function (p) { this.at = p; places.push(p); },
+            getElement: function () { return null; }}; }};
+function requestAnimationFrame() {}
+function addTrailPoint() {}
+function _drawVectors() {}
+function _updateCompass(heading) { shown = Math.round(heading) % 360; }
+function pass(ms) {
+    for (var end = clock + ms; clock < end; clock += 16) {
+        _animateMarker(clock);
+    }
+    return shown;
+}
+''')
+for name in ("overlaysNeedRedraw", "updatePosition", "updateHeading",
+             "_animateMarker"):
+    on_page(function_source(name))
+if not function_source("updateHeading"):
+    on_page("function updateHeading() {}")
+on_page("updateHeading(57)")
+note("it shows the heading", on_page("pass(500)") == 57, on_page("shown"))
+on_page("updateHeading(350)")
+part = on_page("pass(200)")
+note("and turns to the next, the short way round",
+     on_page("pass(500)") == 350 and (part < 57 or part > 350), part)
+note("with nothing drawn on the map", on_page("marker === null"))
+on_page("shown = null")
+note("a heading that stays costs nothing", on_page("pass(300)") is None)
+on_page("updatePosition(40.66, 30.105, 200)")
+note("the first position takes over",
+     on_page("pass(500)") == 200 and on_page("marker.at[0]") == 40.66)
+on_page("updateHeading(15)")
+note("the next aircraft's is shown, not the last one's",
+     on_page("pass(500)") == 15, on_page("shown"))
+note("and no place is made up for it", on_page("marker.at[0]") == 40.66)
+told = []
+
+
+class Anything:
+    def __getattr__(self, name):
+        return lambda *a: told.append((name,) + a)
+
+
+class Window:
+    horizon = vehicle_terrain_worker = _flight_stats = guided_panel = \
+        telemetry = map_view = Anything()
+    view_stack = type("Stack", (), {"currentIndex": lambda self: 0})()
+    _last_pos_time = _last_amsl_alt = _last_groundspeed = _last_climb = None
+    _note_interval = _record_hud_state = _record_agl_history = \
+        lambda self, *_a: None
+
+
+import main as app_main
+app_main.MainWindow.on_position(Window(), 0.0, 0.0, 12.0, 57.0)
+note("0, 0 gives the map the heading and no position",
+     ("update_heading", 57.0) in told
+     and not any(t[0] == "update_position" for t in told))
+del told[:]
+app_main.MainWindow.on_position(Window(), 40.66, 30.105, 12.0, 57.0)
+note("a real place goes there as before",
+     ("update_position", 40.66, 30.105, 57.0) in told
+     and not any(t[0] == "update_heading" for t in told))
 
 print("")
 if fails:

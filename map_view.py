@@ -1948,6 +1948,24 @@ function updatePosition(lat, lon, heading) {
     // update (~2-3 Hz) and looked jerky compared to the marker itself.
 }
 
+// The nose alone, from an aircraft that has no position yet. The compass
+// needs none: it stood still, at the last aircraft's heading, until the
+// first fix.
+var noseOnly = false;
+function updateHeading(heading) {
+    if (marker) {
+        var current = marker.getLatLng();
+        animFrom = [current.lat, current.lng];
+        animHeadingFrom = currentHeading;
+    } else {
+        animHeadingFrom = noseOnly ? currentHeading : heading;
+        noseOnly = true;
+    }
+    animHeadingTo = heading;
+    animStartTime = performance.now();
+    overlaysNeedRedraw();
+}
+
 // ---- vectors attached to the aircraft --------------------------------
 // Every one of these is drawn from telemetry the link already receives -
 // ground velocity out of GLOBAL_POSITION_INT, the bearings out of
@@ -2395,6 +2413,15 @@ function _animateMarker(now) {
             if (Math.abs(target.x - want.x) >= 1 || Math.abs(target.y - want.y) >= 1) {
                 map.panTo(followCentreFor([lat, lon]), {animate: false});
             }
+        }
+    } else if (noseOnly && !overlaysSettled) {
+        var part = Math.min(1, (now - animStartTime) / animDuration);
+        if (part >= 1 || now - lastOverlayMs >= OVERLAY_INTERVAL_MS) {
+            lastOverlayMs = now;
+            overlaysSettled = part >= 1;
+            var turn = ((animHeadingTo - animHeadingFrom + 540) % 360) - 180;
+            currentHeading = (animHeadingFrom + turn * part + 360) % 360;
+            _updateCompass(currentHeading, -1);
         }
     }
     requestAnimationFrame(_animateMarker);
@@ -4134,6 +4161,10 @@ class MapView(QWebEngineView):
     def set_home_bearing(self, bearing_deg: float):
         """Which way home lies, for the compass arrow. Negative hides it."""
         self._run_js(f"setHomeBearing({float(bearing_deg)});")
+
+    def update_heading(self, heading: float):
+        """Where the nose points, from an aircraft with no position yet."""
+        self._run_js(f"updateHeading({heading});")
 
     def set_wind(self, direction_from_deg: float, speed_mps: float):
         """Wind for the compass rose. Direction is where it blows FROM, the

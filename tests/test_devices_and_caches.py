@@ -5,11 +5,14 @@ part failed on V2.5.5:
 
 1. A network camera that went silent left its last picture up as if live:
    half an hour passed before a word was said.
-2. On Windows a choice of UDP never reached FFmpeg.
+2. (On Windows a choice of UDP never reaches FFmpeg, and must not: every
+   camera that plays, plays by its asking for TCP first.)
 3. Typing a camera's address did not enable Start.
 4. A camera stopped while it was still being opened crashed MavGCS on exit.
 5. The saved map reaching its limit was cleared several times over at once.
 6. One failed terrain download left Terrain Alt at "--" on a parked aircraft.
+7. And with that put right, closing on a network that never answers took ten
+   seconds instead of five.
 """
 
 import ctypes
@@ -141,14 +144,16 @@ class FakeCv2:
 
 
 if sys.platform == "win32":
-    for label, transport in vv.TRANSPORTS + vv.TRANSPORTS[::-1]:
-        cv2 = FakeCv2()
-        vv._Reader("rtsp://x", transport=transport)._open(cv2)
-        # Without the option FFmpeg is asked for TCP first, which is what
-        # Auto and TCP have always had here.
-        want = "rtsp_transport;udp" if transport == "udp" else ""
-        note("%s: FFmpeg is given %r" % (label, want), cv2.seen == want,
-             cv2.seen)
+    putenv = ctypes.CDLL("msvcrt")._putenv
+    # Nothing set, as on nearly every computer; and what a user set.
+    for own in ("", "rtsp_transport;udp"):
+        putenv(b"OPENCV_FFMPEG_CAPTURE_OPTIONS=" + own.encode())
+        for label, transport in vv.TRANSPORTS:
+            cv2 = FakeCv2()
+            vv._Reader("rtsp://x", transport=transport)._open(cv2)
+            note("%s: FFmpeg is left with %r, as in V2.5.4" % (label, own),
+                 cv2.seen == own, cv2.seen)
+    putenv(b"OPENCV_FFMPEG_CAPTURE_OPTIONS=")
 else:
     cv2 = FakeCv2()
     vv._Reader("rtsp://x", transport="udp")._open(cv2)
@@ -310,6 +315,26 @@ time.sleep(0.5)
 note("and then no more", ground.asked == 3 and heights.count(906.0) == 1,
      "%d times" % ground.asked)
 worker.stop()
+
+print("")
+print("7. closing while the network does not answer")
+waits = []
+worker = terrain_provider.VehicleTerrainWorker()
+worker.wait = lambda ms: waits.append(ms) or True
+worker.stop()
+note("by itself it is given five seconds", 4900 <= waits[-1] <= 5000, waits)
+worker = terrain_provider.VehicleTerrainWorker()
+worker.wait = lambda ms: waits.append(ms) or True
+getattr(worker, "wind_down", lambda: None)()
+time.sleep(0.6)
+worker.stop()
+note("told beforehand, what is left of them", waits[-1] <= 4450, waits)
+import inspect
+import main as app_main
+closing = inspect.getsource(app_main.MainWindow.closeEvent)
+note("and the window tells it before it waits for the radar",
+     -1 < closing.find("vehicle_terrain_worker.wind_down()")
+     < closing.find("self.terrain_worker.stop()"))
 
 print("")
 if fails:

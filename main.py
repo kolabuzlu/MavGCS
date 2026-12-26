@@ -1813,7 +1813,11 @@ class NumberBox(QDoubleSpinBox):
 
     def valueFromText(self, text):
         parts = self._misread(text)
-        if parts and not (len(parts[2]) == 3
+        # Whole numbers only: 1,20 is as far as 1,200 can be typed in a box
+        # that ends at 1000. It is no 1 with a fraction to drop: a mission
+        # went out at 1 m.
+        least = 3 if self.decimals() else 2
+        if parts and not (len(parts[2]) >= least
                           and self._may_be_thousands(*parts)):
             head, _mark, tail = parts
             value = float("%s.%s" % (head or "0",
@@ -5457,6 +5461,8 @@ class MainWindow(QMainWindow):
         self.telemetry.set_value("altitude", f"{alt:.2f}")
         if placed:
             self.map_view.update_position(lat, lon, heading)
+        else:
+            self.map_view.update_heading(heading)
         self._last_heading = heading    # for on_ground_track, which is next
         self.map_view.update_terrain_reference(
             self._last_amsl_alt, self._last_groundspeed, self._last_climb
@@ -7571,6 +7577,7 @@ class MainWindow(QMainWindow):
         self._closing = True
         if self.link is not None:
             self.link.stop()
+        self.vehicle_terrain_worker.wind_down()
         self.terrain_worker.stop()
         self.wp_terrain_worker.stop()
         self.vehicle_terrain_worker.stop()
