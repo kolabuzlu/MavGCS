@@ -169,7 +169,9 @@ class Plane:
                 self.items[kind], self.coming = got, None
                 self._ack(M.MAV_MISSION_ACCEPTED, kind)
         elif t == "MISSION_SET_CURRENT":
-            self.place = msg.seq
+            if msg.seq < len(self.items[0]):
+                self.place = msg.seq
+            self.say(M.MAVLink_mission_current_message(self.place))
         elif t == "COMMAND_LONG":
             result = M.MAV_RESULT_ACCEPTED
             if msg.command == M.MAV_CMD_DO_SET_MODE:

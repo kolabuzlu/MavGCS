@@ -54,6 +54,10 @@ LEAFLET_HTML = """
     margin-top: 4px; padding: 4px 10px; cursor: pointer;
     background: #2a6; color: white; border: none; border-radius: 4px;
   }
+  /* ACT, in a waypoint's popup: the blue the waypoint turns once the
+     aircraft is flying to it, and grey while it could not be. */
+  .fly-to-btn.act-btn { background: #2979ff; }
+  .fly-to-btn.act-btn:disabled { background: #9aa5ad; cursor: default; }
   /* The Fly To Here bubble, at half opacity so the map shows through it.
      Deliberately the background alone rather than opacity on the whole
      bubble: that would take the coordinates and the button down with it,
@@ -1101,6 +1105,7 @@ function markMissionSent() {
         }
     }
     refreshWaypointIcons();
+    refreshActButton();
 }
 
 // A Start Mission that never got through, with the next mission already
@@ -1260,7 +1265,44 @@ function wpPopupHtml(m) {
            m._wpId + ');}">' + (isLand ? landNote : hint) +
            '<div style="margin-top:6px">' +
            '<button class="fly-to-btn" onclick="applyWaypoint(' + m._wpId +
-           ')">Apply</button></div></div>';
+           ')">Apply</button> ' +
+           '<button id="wp-act-btn" class="fly-to-btn act-btn" ' +
+           'title="Fly to this waypoint now (AUTO only)" ' +
+           'onclick="actWaypoint(' + m._wpId + ')"' +
+           (wpCanAct(m) ? '' : ' disabled') + '>ACT</button></div></div>';
+}
+
+// ACT: leave the leg being flown and go to this waypoint now. Offered only
+// in AUTO - in RTL or LOITER it would change nothing that can be seen - and
+// only for a point the aircraft has accepted and is not flying to already.
+var wpActReady = false;
+
+function wpCanAct(m) {
+    return wpActReady && !!m._wpSent && !!m._wpSentCmd && !m._wpActive;
+}
+
+function setWaypointActReady(on) {
+    wpActReady = !!on;
+    refreshActButton();
+}
+
+// The popup can be open while the aircraft changes mode or waypoint.
+function refreshActButton() {
+    var btn = document.getElementById('wp-act-btn');
+    if (!btn) { return; }
+    for (var i = 0; i < allWaypointLayers.length; i++) {
+        var m = allWaypointLayers[i];
+        if (m && m._wpId && m.isPopupOpen && m.isPopupOpen()) {
+            btn.disabled = !wpCanAct(m);
+        }
+    }
+}
+
+// Python asks the aircraft. The blue follows once the aircraft says that it
+// is flying there, as it does on any other leg.
+function actWaypoint(id) {
+    if (bridge) { bridge.waypointAct(id); }
+    map.closePopup();
 }
 
 // Height held aside while a point is switched to Land, so switching back
@@ -1334,6 +1376,7 @@ function setActiveWaypoint(id) {
         m._wpActive = want;
         refreshWpIcon(m);
     }
+    refreshActButton();
 }
 
 function waypointAdded(lat, lon, id) {
@@ -3785,6 +3828,7 @@ class Bridge(QObject):
     waypoint_added = Signal(float, float, int)
     waypoint_alt_changed = Signal(int, float)
     waypoint_cmd_changed = Signal(int, str)
+    waypoint_act = Signal(int)
     adsb_toggled = Signal(bool)
     adsb_center_changed = Signal(float, float)
     tile_cache_limit_changed = Signal(int)
@@ -3822,6 +3866,11 @@ class Bridge(QObject):
     @Slot(int, float)
     def waypointAltChanged(self, wp_id, alt):
         self.waypoint_alt_changed.emit(wp_id, alt)
+
+    @Slot(int)
+    def waypointAct(self, wp_id):
+        """ACT pressed in a waypoint's popup: fly to it now."""
+        self.waypoint_act.emit(int(wp_id))
 
     @Slot(str)
     def fenceRequested(self, points_json):
@@ -3907,6 +3956,7 @@ class MapView(QWebEngineView):
     waypoint_added = Signal(float, float, int)
     waypoint_alt_changed = Signal(int, float)
     waypoint_cmd_changed = Signal(int, str)
+    waypoint_act = Signal(int)
     adsb_toggled = Signal(bool)
     adsb_center_changed = Signal(float, float)
     tile_cache_limit_changed = Signal(int)
@@ -3952,6 +4002,8 @@ class MapView(QWebEngineView):
             self.waypoint_alt_changed, Qt.ConnectionType.QueuedConnection)
         self._bridge.waypoint_cmd_changed.connect(
             self.waypoint_cmd_changed, Qt.ConnectionType.QueuedConnection)
+        self._bridge.waypoint_act.connect(
+            self.waypoint_act, Qt.ConnectionType.QueuedConnection)
         self._bridge.fence_requested.connect(
             self.fence_requested, Qt.ConnectionType.QueuedConnection)
         self._bridge.fence_cleared.connect(
@@ -4318,6 +4370,10 @@ class MapView(QWebEngineView):
     def set_active_waypoint(self, wp_id):
         """Mark the leg being flown. -1 clears it."""
         self._run_js("setActiveWaypoint(%d);" % int(wp_id))
+
+    def set_waypoint_act_ready(self, on):
+        """Whether ACT, in a waypoint's popup, can do anything now."""
+        self._run_js("setWaypointActReady(%s);" % ("true" if on else "false"))
 
     def set_fence_armed(self, on):
         """Draw the fence as armed only once the aircraft has said so."""

@@ -755,6 +755,17 @@ class MavlinkLink(QThread):
         # The positions of the mission the aircraft last accepted, while its
         # place in that one still means something. See keep_place.
         self._mission_aboard = None
+        # The same mission as [(lat, lon, type), ...] for as long as the
+        # aircraft holds it, landed or not: what ACT may name a waypoint of.
+        self._mission_items = None
+        # The waypoint ACT asked for and not yet confirmed, which one was
+        # being flown to then, and when to ask again and when to stop. See
+        # fly_to_mission_item.
+        self._wp_wanted = None
+        self._wp_before = None
+        self._wp_retry_next = 0.0
+        self._wp_retry_until = 0.0
+        self._mission_now = None        # by the aircraft's last word
         # Kept so a failed upload can be tried again without making
         # the pilot draw the whole thing a second time.
         self._fence_retry_left = 0
@@ -988,6 +999,8 @@ class MavlinkLink(QThread):
             # rather than look like it is still trying.
             # A mode press that the link swallowed, sent again.
             self._drive_mode_request(now)
+            # And for a waypoint asked for with ACT.
+            self._drive_waypoint_request(now)
             # And the same for a terrain-following press.
             self._drive_terrain_follow(now)
             # And for a polygon added to a fence that was already on.
@@ -1318,6 +1331,8 @@ class MavlinkLink(QThread):
                             self._late_until = time.time() + self.LATE_ITEMS_S
                         n_real_waypoints = len(pending) - 1  # exclude home placeholder
                         self._mission_aboard = [(p[0], p[1]) for p in pending]
+                        self._mission_items = [
+                            (p[0], p[1], p[3]) for p in pending]
                         self.mission_uploaded.emit()
                         if self._mission_restart:
                             # One lock from the look to the send: see
@@ -1729,6 +1744,7 @@ class MavlinkLink(QThread):
                 # this is one ahead of our own list - main.py does that
                 # subtraction, since it owns the list.
                 self.mission_current_update.emit(int(msg.seq))
+                self._note_mission_item(int(msg.seq))
 
             elif mtype == "RANGEFINDER":
                 self.status_update.emit({"rangefinder_m": f"{msg.distance:.2f}"})
@@ -4698,6 +4714,7 @@ class MavlinkLink(QThread):
         self._clear_answer_by = None    # an answer from here on is this one's
         if restart:
             self._mission_aboard = None
+            self._mission_items = None
         keep_place = (not restart and self._was_armed
                       and self._vehicle_mode not in (None, "AUTO")
                       and self._mission_aboard
@@ -4804,6 +4821,7 @@ class MavlinkLink(QThread):
             # aircraft as a geofence through its waypoints, and switched on.
             self._mission_kind = "mission"
             self._mission_aboard = None
+            self._mission_items = None
             if fence_stopped:
                 self._fence_retry_left = 0
         if fence_stopped:
@@ -5078,6 +5096,123 @@ class MavlinkLink(QThread):
             self._clear_mode_request()
             return
         self._send_mode(self._mode_wanted, custom_mode)
+
+    # ---- ACT: fly to this waypoint of the mission now ----
+
+    def mission_item_type(self, seq):
+        """What an item of the mission on the aircraft is - WAYPOINT, LAND
+        or LOITER - or None for one it has not been given from here."""
+        items = self._mission_items
+        if items is None or not 0 < seq < len(items):
+            return None
+        return items[seq][2]
+
+    def fly_to_mission_item(self, seq, lat, lon):
+        """Leave the leg being flown and go straight to this waypoint, in
+        AUTO. From there the mission goes on as it always does.
+
+        MISSION_SET_CURRENT, and not the command that does the same: with
+        that one ArduPlane first joins the line from the waypoint before,
+        500 m aside in the simulator, where this one flies straight there.
+        The message has no answer of its own. What confirms it is the
+        aircraft naming the waypoint it is flying to, and until it does the
+        press is sent again, the way a mode is - see _drive_waypoint_request.
+
+        AUTO only. In RTL the aircraft would take it, stay in RTL, and go
+        there the next time AUTO is pressed, long after it was meant.
+        """
+        self._wp_wanted = None          # this press replaces the one before
+        if self.master is None:
+            self.command_feedback.emit("Not connected - can't change waypoint")
+            return False
+        if (self._mission_state is not None
+                and self._mission_kind == "mission"):
+            self.command_feedback.emit(
+                "The mission is still being sent - press ACT again after it")
+            return False
+        items = self._mission_items
+        if (items is None or not 0 < seq < len(items)
+                or items[seq][:2] != (lat, lon)):
+            # Connected since the mission was sent, or it was cleared: its
+            # waypoint of that number may be another one altogether.
+            self.command_feedback.emit(
+                "Not sure the aircraft has this mission - press Update, "
+                "then ACT")
+            return False
+        if self._vehicle_mode != "AUTO" or self._mode_wanted not in (
+                None, "AUTO"):
+            self.command_feedback.emit(
+                "ACT works in AUTO only - waypoint not changed")
+            return False
+        if self._mission_now == seq:
+            self.command_feedback.emit(f"Already flying to waypoint {seq}")
+            return False
+        self._wp_before = self._mission_now
+        if not self._send_waypoint(seq):
+            return False
+        now = time.time()
+        self._wp_retry_next = now + self.MODE_RETRY_EVERY_S
+        self._wp_retry_until = now + self.MODE_RETRY_FOR_S
+        self.command_feedback.emit(f"Requested waypoint {seq}")
+        self._wp_wanted = seq           # last: the link's thread reads it
+        if self._mission_now == seq:
+            self._note_mission_item(seq)    # answered before that line ran
+        return True
+
+    def _send_waypoint(self, seq):
+        """Put one waypoint request on the wire. True if it went."""
+        try:
+            with self._send_lock:
+                self.master.mav.mission_set_current_send(
+                    self.master.target_system,
+                    self.master.target_component,
+                    seq,
+                )
+            return True
+        except Exception as e:
+            self.command_feedback.emit(f"Failed to change waypoint: {e}")
+            return False
+
+    def _note_mission_item(self, seq):
+        """The aircraft saying which waypoint it is flying to.
+
+        The one asked for: done. Neither that one nor the one it was flying
+        to then: it has moved on by itself, perhaps past the very waypoint
+        that was asked for, and asking again would turn it back.
+        """
+        self._mission_now = seq
+        wanted = self._wp_wanted
+        if wanted is None:
+            return
+        if seq == wanted:
+            self._wp_wanted = None
+            self.command_feedback.emit(
+                f"ACT waypoint {seq}: confirmed by the aircraft")
+        elif self._wp_before is not None and seq != self._wp_before:
+            self._wp_wanted = None
+            self.command_feedback.emit(
+                f"The aircraft went on to waypoint {seq} - not repeating "
+                f"{wanted}")
+
+    def _drive_waypoint_request(self, now):
+        """Ask for the waypoint again, or give up on it."""
+        wanted = self._wp_wanted
+        if wanted is None or self.master is None:
+            return
+        if self._vehicle_mode != "AUTO" or self._mode_wanted not in (
+                None, "AUTO"):
+            # RTL, whoever asked for it, is never followed by this.
+            self._wp_wanted = None
+            self.command_feedback.emit(
+                f"Leaving AUTO - not repeating waypoint {wanted}")
+        elif now >= self._wp_retry_until:
+            self._wp_wanted = None
+            self.command_feedback.emit(
+                f"Waypoint {wanted} was not confirmed - too much of the link "
+                f"is being lost. Press ACT again.")
+        elif now >= self._wp_retry_next:
+            self._wp_retry_next = now + self.MODE_RETRY_EVERY_S
+            self._send_waypoint(wanted)
 
     # Where an aborted landing goes. RTL climbs to RTL_ALTITUDE and heads
     # for home or the nearest rally point, which is the behaviour of a

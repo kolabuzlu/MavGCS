@@ -130,6 +130,7 @@ function trRenderTerrainRadar() {}
 NAMES = ("wpTypedAlt", "wpAltText", "wpFrameTag",
          "applyWaypoint", "wpIsDirty", "noteMissionSending",
          "markMissionSent", "setWaypointKind", "refreshWaypointIcons",
+         "refreshActButton", "wpCanAct",
          "markMissionUnsent", "commitWaypoints", "uncommitWaypoints",
          "setFenceAccepted", "setFenceArmed", "setFenceFailed", "clearFence",
          "trBuildTerrainGeometry", "trApplyScale")

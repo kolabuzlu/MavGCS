@@ -4770,6 +4770,8 @@ class MainWindow(QMainWindow):
         self._active_wp_id = -1
         # What the aircraft last said it is flying to, or would go back to.
         self._mission_seq = 0
+        # Whether the map has been told that ACT can be pressed.
+        self._act_ready = False
         # The queue as it was before Start Mission, until the aircraft has
         # it: see on_mission_start_failed.
         self._start_undo = None
@@ -5060,6 +5062,7 @@ class MainWindow(QMainWindow):
         self.map_view.waypoint_added.connect(self.on_waypoint_added)
         self.map_view.waypoint_alt_changed.connect(self.on_waypoint_alt_changed)
         self.map_view.waypoint_cmd_changed.connect(self.on_waypoint_cmd_changed)
+        self.map_view.waypoint_act.connect(self.on_waypoint_act)
         self.map_view.fence_requested.connect(self.on_fence_requested)
         self.map_view.home_moved.connect(self.on_home_moved)
         self.map_view.fence_cleared.connect(self.on_fence_cleared)
@@ -6205,6 +6208,7 @@ class MainWindow(QMainWindow):
             self._mode = status_dict["mode"]
             self._push_eta()
             self._mark_active_waypoint()
+            self._set_act_ready(self._mode == "AUTO")
         if "armed" in status_dict:
             armed = status_dict["armed"] == "YES"
             self._armed = armed
@@ -6927,6 +6931,45 @@ class MainWindow(QMainWindow):
         self._active_wp_id = wp_id
         self.map_view.set_active_waypoint(wp_id)
 
+    def _set_act_ready(self, on):
+        """ACT means something only in AUTO, on a link that is up."""
+        if on != self._act_ready:
+            self._act_ready = on
+            self.map_view.set_waypoint_act_ready(on)
+
+    def on_waypoint_act(self, wp_id):
+        """ACT in a waypoint's popup: leave the leg being flown and go to
+        this one now, in AUTO, and on from there.
+
+        Asked about first where a landing is involved, either way round: one
+        started by a slip of the hand, or broken off close to the ground, is
+        not put right by pressing something else.
+        """
+        link = self._require_link()
+        if not link:
+            return
+        ids = [int(wp["id"]) for wp in self._sent_mission]
+        if int(wp_id) not in ids:
+            self.on_command_feedback(
+                "That waypoint is not on the aircraft - press Start Mission")
+            return
+        seq = ids.index(int(wp_id)) + 1     # item 0 is home
+        wp = self._sent_mission[seq - 1]
+        question = None
+        if "LAND" in (link.mission_item_type(seq), wp.get("cmd")):
+            question = ("Waypoint %d is a landing. The aircraft will fly there "
+                        "now and land.\n\nStart the landing?" % seq)
+        elif self._armed and link.mission_item_type(self._mission_seq) == "LAND":
+            question = ("The aircraft is landing. It will break the landing off "
+                        "and fly to waypoint %d.\n\nBreak off the landing?" % seq)
+        if question is not None and QMessageBox.question(
+                self, "Fly to waypoint %d" % seq, question,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return
+        # The link looks again: the mode may have changed under the question.
+        link.fly_to_mission_item(seq, wp["lat"], wp["lon"])
+
     # What a waypoint can be, as the map and the link both name it, and
     # what to call it in a sentence. Anything else is an ordinary
     # waypoint - a type nobody has heard of must not reach the aircraft.
@@ -7549,6 +7592,7 @@ class MainWindow(QMainWindow):
         self._active_wp_id = -1
         self._mission_seq = 0
         self.map_view.set_active_waypoint(-1)
+        self._set_act_ready(False)
         self.map_view.set_eta("")
         self.arm_panel.set_prearm_reason("")
         self.arm_panel.set_armed_state(None)
