@@ -1,5 +1,7 @@
 # MavGCS Changelog
 
+## V2.6.0 - ACT button added.
+
 ## V2.5.6 - Bug fixes and improvements.
 
 ## V2.5.5 - Bug fixes and improvements.
