@@ -1058,6 +1058,7 @@ function wpAltText(m) {
 // terrain was marked "120m agl" in a calm green, and flown 120 m above home.
 var vehicleLacksTerrain = false;
 var WP_NO_TERRAIN = 'no terrain data';
+var WP_TOO_HIGH = ' - too high to land';
 
 function setVehicleLacksTerrain(on) {
     vehicleLacksTerrain = on;
@@ -1068,9 +1069,23 @@ function setVehicleLacksTerrain(on) {
 // out. Blank until then, and blank for a point with no terrain data -
 // which is not the same as a clearance of zero and must not look like
 // one.
+//
+// A landing is flown down to its height, and ends there: at 396 m above the
+// ground it had the same calm green as one on the runway. Not before 50 m,
+// which no terrain data is wrong by on a field, nor any tree or roof high.
+var LAND_TOO_HIGH_M = 50;
+
+function wpLandsTooHigh(m) {
+    return m._wpCmd === 'LAND' && m._clearance !== null
+        && m._clearance !== undefined && m._clearance > LAND_TOO_HIGH_M;
+}
+
 function wpAglText(m) {
     if (vehicleLacksTerrain && m._wpFrame === 'TERRAIN') return WP_NO_TERRAIN;
     if (m._clearance === null || m._clearance === undefined) return '';
+    if (wpLandsTooHigh(m)) {
+        return Math.round(m._clearance) + 'm agl' + WP_TOO_HIGH;
+    }
     // Negative carries its own minus sign, so both cases read the same
     // way: the height above the ground, which for a point inside a hill
     // is simply below zero.
@@ -1898,7 +1913,9 @@ function waypointIcon(number, sent, altText, dirty, belowTerrain, aglText,
     if (aglText) {
         agl = '<div class="wp-agl-label"' +
               (belowTerrain ? ' style="color:#ff8a80"'
-               : aglText === WP_NO_TERRAIN ? ' style="color:#ffc107"'
+               : aglText === WP_NO_TERRAIN
+                 || aglText.slice(-WP_TOO_HIGH.length) === WP_TOO_HIGH
+               ? ' style="color:#ffc107"'
                : '') + '>' +
               aglText + '</div>';
     }

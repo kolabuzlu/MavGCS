@@ -455,15 +455,16 @@ print("10. home, in the track that is saved")
 homes = []
 
 
-class Summary:
+real_dialog = app_main.FlightSummaryDialog
+
+
+class Summary(real_dialog):
     def __init__(self, *_a, home=None):
+        super().__init__(*_a, home=home)
         homes.append(home)
 
-    def exec(self):
-        pass
 
-
-real_dialog, app_main.FlightSummaryDialog = app_main.FlightSummaryDialog, Summary
+app_main.FlightSummaryDialog = Summary
 clock = [1000.0]
 real_monotonic, app_main.time.monotonic = time.monotonic, lambda: clock[0]
 

@@ -36,7 +36,7 @@ fails = []
 
 def note(name, ok, detail=""):
     print("  %-4s %s%s" % ("ok" if ok else "FAIL", name,
-                           ("  (%s)" % (detail,)) if detail != "" else ""))
+                           ("  (%s)" % ascii(detail)) if detail != "" else ""))
     if not ok:
         fails.append(name)
 
@@ -140,11 +140,12 @@ var trVarioBuf = [], TR_RAMP = [[255, 0, 0], [0, 255, 0]];
 var AP_L = 34, AP_R = 292, AP_T = 30, AP_B = 116;
 """
 VARIABLES = ("WP_FRAME_TAGS", "WP_CMD_BADGES", "WP_DRAFT", "WP_NO_TERRAIN",
+             "WP_TOO_HIGH", "LAND_TOO_HIGH_M",
              "vehicleLacksTerrain", "replacedLayers", "TR_UNKNOWN",
              "tileGeneration", "tilesSavedAgain", "savesTiles", "apElevs",
              "apBehind", "apAhead", "apAmsl", "apSlope", "apHistory",
              "apMoved")
-FUNCTIONS = ("wpAltText", "wpAglText", "wpFrameTag", "wpIsDirty",
+FUNCTIONS = ("wpAltText", "wpAglText", "wpLandsTooHigh", "wpFrameTag", "wpIsDirty",
              "waypointIcon", "refreshWpIcon", "refreshWaypointIcons",
              "setVehicleLacksTerrain", "noteMissionSending",
              "markMissionSent", "commitWaypoints", "uncommitWaypoints",
@@ -190,6 +191,33 @@ note("a point measured from home is not touched by it",
      "80m agl" in js("r.icon.html"))
 js("setVehicleLacksTerrain(false);")
 note("it has some again: as before", "120m agl" in js("t.icon.html"))
+
+js("var l = layer({_wpId: 3, _wpNum: 3, _wpAlt: 0, _wpSent: true,"
+   " _clearance: 396.2, _wpCmd: 'LAND', _wpFrame: 'RELATIVE'});"
+   " allWaypointLayers.push(l); refreshWaypointIcons();")
+
+
+def land(clearance, more=""):
+    js("l._clearance = %s; %s refreshWaypointIcons();" % (clearance, more))
+    return js("l.icon.html")
+
+
+AMBER = 'class="wp-agl-label" style="color:#ffc107"'
+note("a landing 396 m up in the air is not the calm green",
+     AMBER in land(396.2) and "396m agl - too high to land" in land(396.2))
+note("nor is it while the aircraft flies to it",
+     AMBER in land(396.2, "l._wpActive = true;"))
+note("one on the field is as before", all(
+    AMBER not in land(c, "l._wpActive = false;") and "%dm agl<" % c in land(c)
+    for c in (0.4, 12, 50)))
+note("one in the ground stays red", "color:#ff8a80" in land(
+    -20, "l._belowTerrain = true;") and "too high" not in land(-20))
+note("and one nobody can judge says nothing",
+     "wp-agl-label" not in land("null", "l._belowTerrain = false;"))
+note("an ordinary waypoint at that height is as before",
+     AMBER not in land(396.2, "l._wpCmd = 'WAYPOINT';")
+     and "396m agl<" in js("l.icon.html"))
+js("allWaypointLayers.pop();")
 
 print("")
 print("2. ground nobody knows")

@@ -104,17 +104,15 @@ real_dialog = app_main.FlightSummaryDialog
 flown = []
 
 
-class Summary:
+class Summary(real_dialog):
     """Left open while the aircraft is armed again."""
 
-    def __init__(self, stats, _earlier, _parent, home=None):
-        self.stats = stats
-
-    def exec(self):
-        self.before = list(self.stats.track)
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.before = list(self._stats.track)
         armed(True)
         w.on_position(41.0, 30.0, 10.0, 0.0)
-        flown.append((self.before, list(self.stats.track), self.stats))
+        flown.append((self.before, list(self._stats.track), self._stats))
 
 
 app_main.FlightSummaryDialog = Summary
@@ -136,6 +134,7 @@ if flown:
          w._flight_stats is not shown and w._flight_stats.running
          and len(w._flight_stats.track) == 1)
 app_main.FlightSummaryDialog = real_dialog
+w._summary_window.close()
 
 print("")
 print("2. before the first position")

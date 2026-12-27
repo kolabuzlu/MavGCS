@@ -77,6 +77,7 @@ class ArtificialHorizon(QWidget):
         self.battery_voltage = None  # total pack voltage (V), None until first update
         self.battery_amps = None     # current being drawn (A)
         self.battery_mah = None      # taken out of the pack so far
+        self.battery_state = 0       # MAV_BATTERY_CHARGE_STATE
         self.cell_count = 4  # default guess: 4S is a common pack size
         # When True the sky/ground fill is skipped so this widget can be
         # rendered as a transparent overlay on the 3D FPV view.
@@ -221,6 +222,11 @@ class ArtificialHorizon(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._position_battery_widgets()
+
+    def set_battery_state(self, state):
+        """What the aircraft itself calls its battery."""
+        self.battery_state = state
+        self.update()
 
     def set_battery_voltage(self, voltage):
         self.battery_voltage = voltage
@@ -591,13 +597,17 @@ class ArtificialHorizon(QWidget):
         painter.setBrush(QBrush(QColor(15, 15, 15, 210)))
         painter.drawRect(batt_rect)
 
-        painter.setPen(QPen(Qt.white))
+        # Low, critical, emergency: in the colours of the EKF and Vibe flags.
+        painter.setPen(QPen({2: Qt.yellow, 3: QColor(255, 60, 60),
+                             4: QColor(255, 60, 60)}.get(
+                                 self.battery_state, Qt.white)))
         painter.setFont(_hud_font("Sans", 10, QFont.Bold))
         total_text = f"{self.battery_voltage:.2f} V" if self.battery_voltage is not None else "-- V"
         painter.drawText(
             QRectF(batt_rect.left() + 6, batt_rect.top() + 3, batt_rect.width() - 12, 18),
             Qt.AlignVCenter | Qt.AlignLeft, total_text,
         )
+        painter.setPen(QPen(Qt.white))
 
         painter.setFont(_hud_font("Sans", 8))
         if self.battery_voltage is not None and self.cell_count:

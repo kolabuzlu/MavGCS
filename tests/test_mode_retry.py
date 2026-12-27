@@ -55,18 +55,24 @@ class Link:
     _drive_mode_request = DRIVE
     _clear_mode_request = CLEAR
     _note_vehicle_mode = MavlinkLink._note_vehicle_mode
+    _tell_mode_change = MavlinkLink._tell_mode_change
+    ASKED_MODE_S = MavlinkLink.ASKED_MODE_S
+    BUTTON_MODES = MavlinkLink.BUTTON_MODES
     _drop_orders = MavlinkLink._drop_orders
 
     def __init__(self, delivery=1.0):
         self._send_lock = threading.RLock()     # as the link's own is
         self._goto = self._alt_order = self._auto_order = None
         self._start_keeps = None
+        self._modes_asked = {}
+        self._mode_known = self._mode_news = None
         self._mode_wanted = None
         self._vehicle_mode = None
         self._mode_before = None
         self._mode_retry_next = 0.0
         self._mode_retry_until = 0.0
         self.command_feedback = Emitter()
+        self.status_text_update = Emitter()
         self.mode_pending = Emitter()
         self.master = self
         self.delivery = delivery

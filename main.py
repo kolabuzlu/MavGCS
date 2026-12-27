@@ -315,16 +315,18 @@ if CPU_RASTERISATION:
 
 import math
 import html
+import json
 import re
 import time
 import weakref
 from collections import deque
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from PySide6.QtCore import (Signal, QCoreApplication, QEvent, QProcess,
                             QTimer, Qt)
 from PySide6.QtGui import (QIcon, QImage, QPainter, QPixmap, QPen, QColor,
-                           QDesktopServices)
+                           QDesktopServices, QValidator)
 from PySide6.QtCore import (QBuffer, QByteArray, QIODevice, QPoint, QPointF,
                             QSize, QUrl, QStandardPaths)
 from PySide6.QtGui import QRegion
@@ -688,7 +690,22 @@ class ReturnHomeEstimator:
     # Worst to best, for deciding which of the two holds above applies.
     _SEVERITY = {"no": 0, "marginal": 1, "yes": 2}
 
+    # The wind is only called too strong against the best speed the aircraft
+    # has kept up for this long, lately. Against the speed of the moment, a
+    # slow turn into a gust would have been a NO; and against the whole
+    # flight, the climb out at full throttle would have hidden every one.
+    SPEED_WINDOW_S = 10.0
+    LATELY_S = 60.0
+
+    # MAV_BATTERY_CHARGE_STATE: critical, and emergency.
+    BATTERY_CRITICAL = (3, 4)
+
     def __init__(self):
+        self.battery_state = 0      # as the aircraft itself calls it
+        self.flying = False
+        self.hovering = False
+        self._speeds = []           # (monotonic seconds, m/s)
+        self._kept_up = []          # (monotonic seconds, m/s over the last 10)
         self.capacity_mah = None
         self.reserve_mah = 0.0
         self.consumed_mah = None
@@ -729,6 +746,34 @@ class ReturnHomeEstimator:
 
     def set_airspeed(self, mps):
         self.airspeed_mps = mps
+        if not self.flying or self.hovering:
+            self._speeds.clear()
+            self._kept_up.clear()
+            return
+        now = time.monotonic()
+        while self._kept_up and now - self._kept_up[0][0] > self.LATELY_S:
+            self._kept_up.pop(0)
+        self._speeds.append((now, mps))
+        if now - self._speeds[0][0] < self.SPEED_WINDOW_S:
+            return
+        while now - self._speeds[1][0] >= self.SPEED_WINDOW_S:
+            self._speeds.pop(0)
+        self._kept_up.append(
+            (now, sum(v for _, v in self._speeds) / len(self._speeds)))
+
+    def set_flying(self, flying):
+        """In the air, by the aircraft's own word."""
+        self.flying = flying
+        if not flying:
+            self._speeds.clear()
+            self._kept_up.clear()
+
+    def set_hovering(self, hovering):
+        """On its rotors, where the airspeed is only the wind."""
+        self.hovering = hovering
+
+    def set_battery_state(self, state):
+        self.battery_state = state
 
     def reset(self):
         self.__init__()
@@ -747,14 +792,28 @@ class ReturnHomeEstimator:
         crosswind alone matches the airspeed there is no heading that
         flies the course, and no honest number to report.
         """
-        v = self.airspeed_mps
+        return self._groundspeed(self.airspeed_mps, self.home_bearing_deg)
+
+    def too_windy_for(self, bearing_deg):
+        """Whether the wind keeps the aircraft from getting anywhere on this
+        bearing, at the best speed it has flown lately. False unless it is
+        known."""
+        best = max((v for _, v in self._kept_up), default=0.0)
+        if (not self.flying or self.hovering or bearing_deg is None
+                or best < self.MIN_AIRSPEED_MPS
+                or self.wind_from_deg is None or self.wind_speed_mps is None):
+            return False
+        gs = self._groundspeed(best, bearing_deg)
+        return gs is None or gs < self.MIN_GROUNDSPEED_MPS
+
+    def _groundspeed(self, v, bearing_deg):
         if v is None or v < self.MIN_AIRSPEED_MPS:
             return None
-        if (self.home_bearing_deg is None or self.wind_from_deg is None
+        if (bearing_deg is None or self.wind_from_deg is None
                 or self.wind_speed_mps is None):
             return v                    # no wind known: still air is the
                                         # best guess available
-        delta = math.radians(self.wind_from_deg - self.home_bearing_deg)
+        delta = math.radians(self.wind_from_deg - bearing_deg)
         head = self.wind_speed_mps * math.cos(delta)
         cross = self.wind_speed_mps * math.sin(delta)
         if abs(cross) >= v:
@@ -793,12 +852,21 @@ class ReturnHomeEstimator:
             return "home", None, self.available_mah()
         need = self.needed_mah()
         have = self.available_mah()
+        if (self.dist_home_m is not None
+                and self.too_windy_for(self.home_bearing_deg)):
+            # It cannot get there at all, whatever is in the pack. This was
+            # two dashes, as if nothing were known.
+            return self._settle(0.0), None, have
         if need is None or have is None or need <= 0.0:
             # Nothing to judge, so nothing to hold on to either - the next
             # real reading should be believed rather than argued with.
             self._state = self._pending = None
             return "off", need, have
-        return self._settle(have / need), need, have
+        state = self._settle(have / need)
+        if state == "yes" and self.battery_state in self.BATTERY_CRITICAL:
+            # Not OK over an aircraft that calls its own battery critical.
+            state = "marginal"
+        return state, need, have
 
     def _raw_state(self, ratio):
         """The verdict this ratio calls for, given the one on show.
@@ -1805,7 +1873,58 @@ class NumberBox(QDoubleSpinBox):
                 and 1 <= len(head) <= 3 and head[0] != "0"
                 and int(head) * 1000 <= most)
 
+    def _outside(self, text):
+        """The number typed, if all that is wrong with it is that it is
+        smaller or larger than this box takes; else None."""
+        found = re.fullmatch(r"\s*([-+]?)([0-9]+)(?:([.,])([0-9]*))?\s*",
+                             text.replace(self.suffix(), ""))
+        if found is None:
+            return None
+        sign, head, mark, tail = found.groups()
+        if (mark and len(tail) == 3
+                and mark == self.locale().groupSeparator()
+                and self._may_be_thousands(head, mark, tail)):
+            head, tail = head + tail, ""
+        number = float("%s%s.%s" % (sign, head, tail or "0"))
+        return (None if self.minimum() <= number <= self.maximum()
+                else number)
+
+    def outside(self):
+        """Whether what is typed is a number this box does not take."""
+        return self._outside(self.text()) is not None
+
+    def allowed(self):
+        return "Allowed here: %g to %g%s" % (
+            self.minimum(), self.maximum(), self.suffix())
+
+    # A number outside the range stays as it was typed, and is refused. Qt
+    # drops the key that takes it outside: 1300 became 130 where 1000 is the
+    # most, -50 became 0, and OK sent that. The three below keep Qt from
+    # putting the last number that fitted in its place later on.
+
+    def focusOutEvent(self, event):
+        typed = self.text() if self.outside() else None
+        super().focusOutEvent(event)
+        if typed is not None:
+            self.lineEdit().setText(typed)
+
+    def keyPressEvent(self, event):
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and self.outside()):
+            event.ignore()              # for the window, whose OK says no
+            return
+        super().keyPressEvent(event)
+
+    def stepBy(self, steps):
+        number = self._outside(self.text())
+        if number is not None:
+            self.setValue(number)       # the nearest it takes
+            return
+        super().stepBy(steps)
+
     def validate(self, text, pos):
+        if self._outside(text) is not None:
+            return QValidator.State.Intermediate, text, pos
         parts = self._misread(text)
         if parts and not self._may_be_thousands(*parts):
             read = text.replace(parts[1], self.locale().decimalPoint())
@@ -1855,9 +1974,17 @@ def ask_number(parent, title, label, value, minValue, maxValue, decimals,
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
-    box.lineEdit().textChanged.connect(
-        lambda _text: ok.setEnabled(box.hasAcceptableInput()))
-    for widget in (text, box, buttons):
+    # Only there while it has something to say: Qt's has no such line.
+    limits = QLabel(box.allowed())
+    limits.setStyleSheet("color: #e74c3c; font-size: 10px;")
+    limits.hide()
+
+    def typed(_text):
+        ok.setEnabled(box.hasAcceptableInput())
+        limits.setVisible(box.outside())
+
+    box.lineEdit().textChanged.connect(typed)
+    for widget in (text, box, limits, buttons):
         layout.addWidget(widget)
     box.setFocus()
     box.selectAll()
@@ -1898,6 +2025,7 @@ class FlyToDialog(QDialog):
         self.error_label.setStyleSheet("color: #e74c3c; font-size: 10px;")
         self.error_label.setWordWrap(True)
         form.addRow(self.error_label)
+        self.alt_spin.lineEdit().textChanged.connect(self._altitude_typed)
 
         buttons = QDialogButtonBox()
         self.fly_btn = buttons.addButton("Fly", QDialogButtonBox.AcceptRole)
@@ -1910,7 +2038,16 @@ class FlyToDialog(QDialog):
 
         self._values = None
 
+    def _altitude_typed(self, _text):
+        if self.alt_spin.outside():
+            self.error_label.setText(self.alt_spin.allowed())
+        elif self.error_label.text() == self.alt_spin.allowed():
+            self.error_label.setText("")
+
     def _validate_and_accept(self):
+        if self.alt_spin.outside():
+            self.error_label.setText(self.alt_spin.allowed())
+            return
         try:
             lat = float(self.lat_edit.text().strip().replace(",", "."))
             lon = float(self.lon_edit.text().strip().replace(",", "."))
@@ -2422,6 +2559,11 @@ class ModePanel(QGroupBox):
     mode_requested = Signal(str)
     fly_to_requested = Signal()
     abort_landing_requested = Signal()
+    landing_held_back = Signal()
+
+    # For so long after ABORT LANDING has become AUTOLAND again, a press was
+    # still meant for the abort.
+    ABORT_AGAIN_S = 2.0
 
     NORMAL_STYLE = "font-size: 10px; padding: 3px 4px;"
     ACTIVE_STYLE = "background-color: #2a6; color: white; font-weight: bold; font-size: 10px; padding: 3px 4px;"
@@ -2473,6 +2615,7 @@ class ModePanel(QGroupBox):
         # that one button stops being a mode request and becomes the way
         # out of the approach.
         self._landing = False
+        self._landing_over_at = float("-inf")
         # The mode the aircraft reports, and the one asked for but not yet
         # confirmed. Kept so either can be repainted without the other
         # being passed in again.
@@ -2564,6 +2707,11 @@ class ModePanel(QGroupBox):
         """
         if self._landing:
             self.abort_landing_requested.emit()
+        elif (time.monotonic() - self._landing_over_at
+              < self.ABORT_AGAIN_S):
+            # The second press of a quick double one: it started the landing
+            # again that the first had broken off.
+            self.landing_held_back.emit()
         else:
             self.mode_requested.emit("AUTOLAND")
 
@@ -2584,6 +2732,8 @@ class ModePanel(QGroupBox):
         # arrived yet.
         if self._pending is not None and mode_name == self._pending:
             self._pending = None
+        if self._landing and mode_name not in (None, "AUTOLAND"):
+            self._landing_over_at = time.monotonic()
         self._landing = mode_name == "AUTOLAND"
         # The menu button doubles as the indicator for everything under
         # it: seven modes share one square of panel, so it has to say
@@ -3178,6 +3328,10 @@ class MissionStartDialog(QDialog):
         self.end_combo.setCurrentIndex(at if at >= 0 else 0)
         form.addRow("At the end", self.end_combo)
         layout.addLayout(form)
+        self.limits = QLabel()
+        self.limits.setStyleSheet("color: #e74c3c; font-size: 10px;")
+        self.limits.hide()
+        layout.addWidget(self.limits)
 
         # What the two choices mean, in words, under them. "Relative" and
         # "Absolute" both name a datum without saying what it is, and
@@ -3198,16 +3352,25 @@ class MissionStartDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self._ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.alt_spin.lineEdit().textChanged.connect(self._altitude_typed)
 
         # The altitude is what gets typed; the frame is usually left alone.
         self.alt_spin.setFocus()
         self.alt_spin.selectAll()
 
+    def _altitude_typed(self, _text):
+        outside = self.alt_spin.outside()
+        self._ok_btn.setEnabled(not outside)
+        self.limits.setText(self.alt_spin.allowed())
+        self.limits.setVisible(outside)
+
     def _offer_height(self):
         """Another frame, another number for the same height - unless one has
         been typed."""
         above_home, above_sea = self._offers
-        if self.alt_spin.value() in self._offers:
+        if (self.alt_spin.value() in self._offers
+                and not self.alt_spin.outside()):
             self.alt_spin.setValue(
                 above_sea if self.frame_combo.currentData() == "ABSOLUTE"
                 else above_home)
@@ -3512,6 +3675,46 @@ class TelemetryRatesDialog(QDialog):
         return att, pos, full
 
 
+def write_position(path, fix):
+    """Keep a position in a file: whole, or as it was before."""
+    beside = path.with_name(path.name + ".new")
+    try:
+        beside.write_text(json.dumps(fix), encoding="utf-8")
+        os.replace(beside, path)
+    except OSError:
+        pass
+
+
+def read_position(path):
+    """The position kept in that file, or None if there is no good one."""
+    if path is None:
+        return None
+    try:
+        fix = json.loads(path.read_text(encoding="utf-8"))
+        fix = {key: float(fix[key])
+               for key in ("lat", "lon", "alt", "at", "speed", "course")
+               if key in fix or key in ("lat", "lon", "at")}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if (not all(math.isfinite(v) for v in fix.values())
+            or abs(fix["lat"]) > 90 or abs(fix["lon"]) > 180):
+        return None
+    return fix
+
+
+def describe_position(fix):
+    """When it was, how high, and which way it was going."""
+    text = datetime.fromtimestamp(fix["at"]).strftime("%Y-%m-%d %H:%M:%S")
+    if "alt" in fix:
+        text += "\n%.0f m %s home" % (
+            abs(fix["alt"]), "below" if fix["alt"] <= -0.5 else "above")
+        if fix.get("speed", 0.0) >= 1.0:
+            text += ", %.0f m/s" % fix["speed"]
+            if fix.get("course", -1.0) >= 0.0:
+                text += " towards %03.0f\u00b0" % (fix["course"] % 360)
+    return text
+
+
 class PositionQrDialog(QDialog):
     """The aircraft's last known position, as something a phone can scan.
 
@@ -3531,7 +3734,7 @@ class PositionQrDialog(QDialog):
     # installed and the website when it is not, on either phone.
     MAPS_URL = "https://www.google.com/maps/search/?api=1&query=%.6f,%.6f"
 
-    def __init__(self, lat, lon, parent=None):
+    def __init__(self, lat, lon, parent=None, when=""):
         super().__init__(parent)
         self.setWindowTitle("Last known position")
         self.setModal(True)
@@ -3563,6 +3766,12 @@ class PositionQrDialog(QDialog):
         coords.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(coords)
+
+        if when:
+            seen = QLabel(when)
+            seen.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            seen.setStyleSheet("font-size: 12px;")
+            layout.addWidget(seen)
 
         hint = QLabel("Scan with a phone to open it in Google Maps.")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -4738,8 +4947,20 @@ class MainWindow(QMainWindow):
         self._flight_start = None
         # Accumulates the numbers reported after landing.
         self._flight_stats = FlightStats()
-        # The one whose summary is on the screen, if any.
-        self._stats_on_show = None
+        # The flight last reported on: (its record, the parts before the
+        # link dropped, home), and the window with it, while that is open.
+        self._last_summary = None
+        self._summary_window = None
+        self.flight_time_label.mouseReleaseEvent = self._on_flight_time_click
+        # Gone while armed, and not heard since.
+        self._lost_armed = False
+        self._vehicle_cleared_at = float("-inf")
+        # The last place the aircraft was, with when and how high. Kept in
+        # this file as well, if there is one: see keep_position_in.
+        self._last_fix = None
+        self._position_file = None
+        self._position_saved_at = float("-inf")
+        self._wp_bearing = None
         # Can it still get home on what is left in the pack?
         self._return_home = ReturnHomeEstimator()
         # SYS_STATUS's own remaining-percent figure, shown beneath the
@@ -5195,7 +5416,7 @@ class MainWindow(QMainWindow):
         self.waypoint_panel.mode_toggled.connect(self.on_waypoint_mode_toggled)
         self.waypoint_panel.start_requested.connect(self.on_start_mission)
         self.waypoint_panel.update_requested.connect(self.on_update_mission)
-        self.waypoint_panel.clear_requested.connect(self.on_clear_waypoints)
+        self.waypoint_panel.clear_requested.connect(self.on_clear_pressed)
         self.waypoint_panel.clear_mission_requested.connect(self.on_clear_vehicle_mission)
         # These two go through wrapper methods rather than binding
         # directly to self.link.set_mode/preflight_calibration - a direct
@@ -5205,6 +5426,7 @@ class MainWindow(QMainWindow):
         # instance, but the old binding doesn't follow it).
         self.mode_panel.mode_requested.connect(self.on_mode_requested)
         self.mode_panel.abort_landing_requested.connect(self.on_abort_landing)
+        self.mode_panel.landing_held_back.connect(self.on_landing_held_back)
         self.mode_panel.fly_to_requested.connect(self.on_fly_to_latlon)
         self.arm_panel.arm_requested.connect(self.on_arm_requested)
         self.arm_panel.force_disarm_requested.connect(self.on_force_disarm)
@@ -5246,6 +5468,7 @@ class MainWindow(QMainWindow):
         self.terrain_worker.update_telemetry(
             self._last_lat, self._last_lon, self._last_heading,
             self._last_groundspeed, course_deg if course_deg >= 0.0 else None)
+        self._keep_position(course_deg, groundspeed)
 
     # Below this the aircraft is not really going anywhere, and
     # distance/speed turns into hours that change every second.
@@ -5280,6 +5503,7 @@ class MainWindow(QMainWindow):
     def on_nav_target(self, bearing_deg, distance_m):
         self.map_view.set_nav_target(bearing_deg, distance_m)
         self._wp_dist = distance_m
+        self._wp_bearing = bearing_deg
         self._push_eta()
 
     def _push_eta(self):
@@ -5294,6 +5518,10 @@ class MainWindow(QMainWindow):
         # disappearing would look like a fault, where a dash says plainly
         # that there is no arrival to time.
         if getattr(self, "_mode", None) not in self.ETA_NAV_MODES:
+            self.map_view.set_eta(self.ETA_LABEL, "--")
+            return
+        if self._return_home.too_windy_for(self._wp_bearing):
+            # Held back or blown away by the wind: there is no arrival.
             self.map_view.set_eta(self.ETA_LABEL, "--")
             return
         dist = getattr(self, "_wp_dist", None)
@@ -5328,6 +5556,13 @@ class MainWindow(QMainWindow):
     def on_battery_power(self, amps, consumed_mah):
         self._return_home.set_power(amps, consumed_mah)
         self.horizon.set_battery_power(amps, consumed_mah)
+
+    def on_battery_state(self, state):
+        self._return_home.set_battery_state(state)
+        self.horizon.set_battery_state(state)
+
+    def on_flying(self, flying):
+        self._return_home.set_flying(flying)
 
     def on_battery_limits(self, capacity_mah, low_mah):
         self._return_home.set_limits(capacity_mah, low_mah)
@@ -5522,6 +5757,8 @@ class MainWindow(QMainWindow):
         if placed:
             self._last_lat = lat
             self._last_lon = lon
+            self._last_fix = {"lat": lat, "lon": lon, "alt": alt,
+                              "at": time.time()}
             self._record_agl_history(lat, lon)
         self._push_agl_altitude()
         self.guided_panel.set_last_alt(alt)
@@ -5570,7 +5807,9 @@ class MainWindow(QMainWindow):
         self.flight_time_label.setToolTip(
             "The aircraft was already armed when this GCS connected, so it "
             "has been flying at least this long - the autopilot doesn't "
-            "report when it armed." if self._flight_partial else "")
+            "report when it armed." if self._flight_partial
+            else "" if self._last_summary is None
+            else "Click to see the summary of the last flight again.")
 
     def _update_vehicle_state_label(self):
         """Single box: ARMED (red) while armed; otherwise READY TO ARM
@@ -5578,6 +5817,9 @@ class MainWindow(QMainWindow):
         "ready to arm" only means anything pre-arm, so armed always wins."""
         if self._armed:
             text, color = "ARMED", "#e74c3c"
+        elif self._lost_armed:
+            # NOT READY TO ARM stood there for an aircraft in the air.
+            text, color = "UNKNOWN - WAS ARMED", "#e6a23c"
         elif self._ready_to_arm:
             text, color = "READY TO ARM", "#2ecc71"
         else:
@@ -5610,11 +5852,41 @@ class MainWindow(QMainWindow):
         link with it. _last_lat is never cleared when a link drops, so
         the fix outlives the telemetry that carried it.
         """
-        if self._last_lat is None or self._last_lon is None:
+        fix = self._last_fix
+        if fix is None:
+            # Nothing heard since MavGCS was opened: the one from before.
+            fix = read_position(self._position_file)
+        if fix is None:
             self._show_link_message(
                 "No position yet - nothing to put in a QR code.")
             return
-        PositionQrDialog(self._last_lat, self._last_lon, self).exec()
+        PositionQrDialog(fix["lat"], fix["lon"], self,
+                         when=describe_position(fix)).exec()
+
+    # Often enough to be close to where it is, seldom enough for the disk.
+    POSITION_SAVE_S = 5.0
+
+    def keep_position_in(self, path):
+        """Keep the last known position in a file, for after a restart.
+
+        Set by main() and nowhere else, so that a test flying at 40 north
+        cannot leave a place behind that somebody then goes to look for.
+        """
+        self._position_file = path
+
+    def _keep_position(self, course_deg, groundspeed):
+        if self._last_fix is None:
+            return
+        self._last_fix["speed"] = groundspeed
+        self._last_fix["course"] = course_deg
+        if (self._armed and time.monotonic() - self._position_saved_at
+                >= self.POSITION_SAVE_S):
+            self._save_position()
+
+    def _save_position(self):
+        if self._position_file is not None and self._last_fix is not None:
+            self._position_saved_at = time.monotonic()
+            write_position(self._position_file, self._last_fix)
 
     def on_video_requested(self):
         """Open the video window, or bring it back if it is already up.
@@ -6259,6 +6531,10 @@ class MainWindow(QMainWindow):
         if link:
             link.abort_landing()
 
+    def on_landing_held_back(self):
+        self.on_command_feedback(
+            "Landing just aborted - press AUTOLAND again to land")
+
     def on_calibration_requested(self):
         link = self._require_link()
         if link:
@@ -6307,21 +6583,25 @@ class MainWindow(QMainWindow):
                 self._fly_to_at = None
             self.mode_panel.set_active_mode(status_dict["mode"])
             self._mode = status_dict["mode"]
+            self._return_home.set_hovering(self._mode.startswith("Q"))
             self._push_eta()
             self._mark_active_waypoint()
             self._set_act_ready(self._mode == "AUTO")
         if "armed" in status_dict:
             armed = status_dict["armed"] == "YES"
             self._armed = armed
+            self._lost_armed = False
             self.arm_panel.set_armed_state(armed)
             self._update_vehicle_state_label()
             self._set_flight_timer_running(armed)
             if armed:
                 self.arm_panel.set_prearm_reason("")
                 if not self._flight_stats.running:
-                    if self._flight_stats is self._stats_on_show:
+                    if (self._last_summary is not None and
+                            self._flight_stats is self._last_summary[0]):
                         # Its summary is still open, for its track to be
-                        # saved from: the new flight gets a record of its own.
+                        # saved from, or can be opened again: the new flight
+                        # gets a record of its own.
                         self._fresh_flight_stats()
                     # Same test the flight timer uses: if this link never saw
                     # the vehicle disarmed, we joined a flight already under
@@ -6394,6 +6674,7 @@ class MainWindow(QMainWindow):
             # asked for - the list is a minute of radio on some links, and
             # that is not a cost to impose on every connection.
             self._forget_parameters()
+            self.horizon.set_battery_state(0)
         self._was_connected = connected
         self._set_link_status(connected, message)
         # Once the aircraft has been heard, Connect becomes Add Link - and
@@ -6409,6 +6690,10 @@ class MainWindow(QMainWindow):
         # where command feedback already appears.
         if not connected and message.lower().startswith("connection failed"):
             self._show_link_message(message)
+        elif not connected and message.startswith("Waiting for heartbeat"):
+            # Half a minute of DISCONNECTED and nothing else.
+            self._show_link_message(
+                "Waiting to hear the aircraft - up to 30 seconds")
         elif connected:
             # Once connected, the last attempt's complaint is history, and
             # it reads as a live problem sitting under a green CONNECTED.
@@ -6562,12 +6847,36 @@ class MainWindow(QMainWindow):
         # than after it: a flight begun while it is open may have been cut
         # short by the link, and that part is not this flight's to forget.
         self._suspended_flights = []
-        before, self._stats_on_show = self._stats_on_show, self._flight_stats
-        try:
-            FlightSummaryDialog(self._flight_stats, earlier, self,
-                                home=self._home_of_flight()).exec()
-        finally:
-            self._stats_on_show = before
+        self._last_summary = (self._flight_stats, earlier,
+                              self._home_of_flight())
+        self.flight_time_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_flight_time()
+        self._open_summary()
+
+    def _open_summary(self):
+        """The report of the last flight, in a window beside this one.
+
+        It used to hold everything else until it was closed: RTL and ARM did
+        nothing, with the next aircraft already waiting to go.
+        """
+        stats, earlier, home = self._last_summary
+        window = FlightSummaryDialog(stats, earlier, self, home=home)
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._summary_window = window
+        window.finished.connect(partial(self._summary_closed, window))
+        window.show()
+
+    def _summary_closed(self, window, _result=0):
+        if self._summary_window is window:
+            self._summary_window = None
+
+    def _on_flight_time_click(self, _event):
+        """The flight time, clicked: the summary of the last flight again."""
+        if self._summary_window is not None:
+            self._summary_window.raise_()
+            self._summary_window.activateWindow()
+        elif self._last_summary is not None:
+            self._open_summary()
 
     def _fresh_flight_stats(self):
         self._flight_stats = FlightStats()
@@ -7205,6 +7514,21 @@ class MainWindow(QMainWindow):
         self._recheck_waypoint_terrain()
         self._recheck_fence_containment()
 
+    def on_clear_pressed(self):
+        """The Clear button, clicked: the map only.
+
+        In AUTO that takes the mission being flown off the map, and not a
+        word said that the aircraft goes on with it. Held for 3 s it clears
+        the aircraft first, and the click comes after that all the same.
+        """
+        flown = (self._sent_mission and self._was_connected and self._armed
+                 and self._mode == "AUTO"
+                 and time.monotonic() - self._vehicle_cleared_at > 30.0)
+        self.on_clear_waypoints()
+        if flown:
+            self.on_command_feedback(
+                "Map cleared - the aircraft is still flying its mission")
+
     def on_clear_waypoints(self):
         self._waypoint_queue = []
         self._sent_mission = []
@@ -7224,6 +7548,7 @@ class MainWindow(QMainWindow):
         fires normally on release regardless of hold duration)."""
         link = self._require_link()
         if link:
+            self._vehicle_cleared_at = time.monotonic()
             link.clear_mission()
 
     def on_start_mission(self):
@@ -7493,6 +7818,8 @@ class MainWindow(QMainWindow):
         self.link.vfr_update.connect(self.on_vfr)
         self.link.battery_power_update.connect(self.on_battery_power)
         self.link.battery_limits_update.connect(self.on_battery_limits)
+        self.link.battery_state_update.connect(self.on_battery_state)
+        self.link.flying_update.connect(self.on_flying)
         self.link.home_distance_update.connect(self.on_home_distance)
         self.link.wind_update.connect(self.on_wind)
         self.link.status_update.connect(self.on_status)
@@ -7569,7 +7896,7 @@ class MainWindow(QMainWindow):
         self._set_link_status(False, "Connecting...")
         # Clear the previous attempt's complaint as soon as a new one
         # starts, rather than leaving it up through "Connecting...".
-        self._clear_link_message()
+        self._show_link_message("Connecting...")
         self._connect_link(connection_string)
 
     def on_disconnect_requested(self):
@@ -7735,6 +8062,10 @@ class MainWindow(QMainWindow):
         frame is the last thing known about the aircraft, and the position
         in particular is how you go and find it.
         """
+        # Until an aircraft is heard again. Both ways of losing it can come
+        # through here one after the other, the second with nothing armed.
+        self._lost_armed = self._lost_armed or self._armed
+        self._save_position()
         self._armed = False
         self._ready_to_arm = False
         # Same reason the EKF and Vibe flags go: a strip of green lights
@@ -7807,6 +8138,9 @@ class MainWindow(QMainWindow):
         # First, before anything below has a chance to take long enough
         # for a timer to fire into the middle of it. See _closing.
         self._closing = True
+        self._save_position()
+        for summary in self.findChildren(FlightSummaryDialog):
+            summary.close()
         if self.link is not None:
             self.link.stop()
         self.vehicle_terrain_worker.wind_down()
@@ -8041,6 +8375,7 @@ def main():
               % ((scale,) + screen + DESIGN_SCREEN_POINTS))
     app = QApplication(sys.argv)
     window = MainWindow(connection_string)
+    window.keep_position_in(data_dir() / "last_position.json")
     window.showMaximized()
     sys.exit(app.exec())
 

@@ -25,6 +25,7 @@ import time
 import math
 import queue
 import re
+import socket
 import struct
 import threading
 from PySide6.QtCore import QThread, Signal
@@ -65,6 +66,38 @@ def _open_mavlink_connection(connection_string):
         except ValueError:
             pass
     return _read_serial_promptly(mavutil.mavlink_connection(connection_string))
+
+
+def why_not_open(error, connection_string):
+    """Why a connection did not open, in a pilot's words, or "" where it is
+    none of the reasons known here.
+
+    The system has its own words, and has them in its own language: a radio
+    pulled out read "FileNotFoundError(2, 'Sistem belirtilen dosyayi ...".
+    """
+    parts = connection_string.split(":")
+    if type(error).__name__ == "SerialException":
+        port = connection_string.rsplit(":", 1)[0]
+        text = str(error)
+        if "FileNotFoundError" in text or "No such file" in text:
+            return f"{port} is not there - is it plugged in?"
+        if "PermissionError" in text or "Resource busy" in text:
+            return f"{port} is not free - is another program using it?"
+        return ""
+    if len(parts) != 3:
+        return ""
+    host, port = parts[1], parts[2]
+    if isinstance(error, ConnectionRefusedError):
+        return f"nothing is listening at {host}:{port}"
+    if isinstance(error, TimeoutError):
+        return f"no answer from {host}:{port}"
+    if isinstance(error, socket.gaierror):
+        return f"no such address: {host}"
+    if (parts[0] in ("udp", "udpin") and isinstance(error, OSError)
+            and (getattr(error, "winerror", None) in (10013, 10048)
+                 or error.errno == errno.EADDRINUSE)):
+        return f"port {port} is not free - is another program using it?"
+    return ""
 
 
 def _log(kind, text):
@@ -419,6 +452,11 @@ class MavlinkLink(QThread):
     # what the pack holds, the second is the reserve the aircraft will
     # failsafe on - so arriving with less than that is not arriving.
     battery_limits_update = Signal(float, float)  # capacity mAh, low mAh
+    # What the aircraft itself says of the pack: MAV_BATTERY_CHARGE_STATE, by
+    # the limits set in it. 1 is fine, 2 low, 3 critical, 0 does not say.
+    battery_state_update = Signal(int)
+    # Whether it is in the air, by its own word.
+    flying_update = Signal(bool)
 
     # Straight-line distance to home in metres. Already computed for the
     # telemetry row, but that one is a formatted string.
@@ -596,6 +634,18 @@ class MavlinkLink(QThread):
         # request that was lost. See _note_vehicle_mode.
         self._vehicle_mode = None
         self._mode_before = None
+        # What has been sent from here that can change it, {mode: when}, the
+        # mode the pilot knows of, and one heard only once so far. See
+        # _tell_mode_change.
+        self._modes_asked = {}
+        self._mode_known = None
+        self._mode_news = None
+        # A speed on its way, (m/s, when): see COMMAND_ACK.
+        self._speed_asked = None
+        # See _note_gps_fix.
+        self._gps_had_fix = False
+        self._gps_lost_at = None
+        self._gps_lost_said = False
         # TERRAIN_FOLLOW: what the aircraft last said, and what we have
         # asked it to be and not yet seen echoed. See set_terrain_follow.
         self._terrain_follow = None
@@ -961,7 +1011,9 @@ class MavlinkLink(QThread):
             if not self._running:
                 return
             if hb is None:
-                self.connection_status.emit(False, "Connection failed: no heartbeat received")
+                self.connection_status.emit(
+                    False, "Connection failed: nothing heard from the "
+                    "aircraft in 30 s (no heartbeat received)")
                 return
             # wait_heartbeat() in this pymavlink version doesn't populate
             # target_component itself (only target_system gets locked onto
@@ -1007,7 +1059,10 @@ class MavlinkLink(QThread):
                 self._request_pid_mask()
                 self._request_trim_throttle()
         except Exception as e:
-            self.connection_status.emit(False, f"Connection failed: {e}")
+            why = why_not_open(e, self.connection_string)
+            self.connection_status.emit(
+                False, f"Connection failed: {why} ({e})" if why
+                else f"Connection failed: {e}")
             return
 
         last_heartbeat_sent = 0.0
@@ -1420,6 +1475,7 @@ class MavlinkLink(QThread):
                                 )
                                 self._hold_begin()
                                 if not stay:
+                                    self._modes_asked["AUTO"] = time.time()
                                     self.master.mav.command_long_send(
                                         self.master.target_system,
                                         self.master.target_component,
@@ -1576,6 +1632,19 @@ class MavlinkLink(QThread):
                         and self._goto is not None):
                     # Taken or refused, it arrived: the line above says which.
                     self._order_answered(self._goto)
+                if (msg.command == mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED
+                        and msg.result
+                        != mavutil.mavlink.MAV_RESULT_IN_PROGRESS):
+                    asked, self._speed_asked = self._speed_asked, None
+                    if (asked is not None
+                            and time.time() - asked[1] <= self.SPEED_ANSWER_S
+                            and msg.result
+                            != mavutil.mavlink.MAV_RESULT_ACCEPTED):
+                        # "Requested speed change" went on standing there.
+                        self.command_feedback.emit(
+                            "The aircraft refused the new speed, %.1f m/s"
+                            % asked[0] + (" (in %s)" % self._vehicle_mode
+                                          if self._vehicle_mode else ""))
                 if msg.command == mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE:
                     self._on_fence_enforce_ack(msg.result)
                 if msg.command == mavutil.mavlink.MAV_CMD_DO_SET_HOME:
@@ -1750,6 +1819,7 @@ class MavlinkLink(QThread):
                 hdop = "--" if msg.eph == 65535 else f"{msg.eph / 100.0:.2f}"
                 self.status_update.emit({"sat_count": sat_count, "gps_hdop": hdop})
                 self._gps_fix_type = msg.fix_type
+                self._note_gps_fix(msg.fix_type, time.time())
                 # -1 where the receiver reports the "unknown" sentinel,
                 # so a missing figure is never mistaken for a bad one.
                 self.gps_quality_update.emit(
@@ -1887,6 +1957,8 @@ class MavlinkLink(QThread):
                 # report rather than a misleading zero.
                 if not self._is_flight_battery(msg):
                     continue
+                self.battery_state_update.emit(
+                    int(getattr(msg, "charge_state", 0)))
                 consumed = getattr(msg, "current_consumed", -1)
                 if consumed >= 0:
                     self.status_update.emit(
@@ -1964,6 +2036,14 @@ class MavlinkLink(QThread):
                 )
                 self._heard_armed = armed
                 self.status_update.emit({"mode": mode, "armed": "YES" if armed else "no"})
+
+                # ACTIVE is ArduPlane's is_flying(), STANDBY that it is not. In
+                # a failsafe it says CRITICAL instead, of either.
+                if not armed or (msg.system_status
+                                 == mavutil.mavlink.MAV_STATE_STANDBY):
+                    self.flying_update.emit(False)
+                elif msg.system_status == mavutil.mavlink.MAV_STATE_ACTIVE:
+                    self.flying_update.emit(True)
 
                 # The aircraft saying which mode it is in is the only
                 # confirmation worth having - an ACK says the command was
@@ -5057,6 +5137,8 @@ class MavlinkLink(QThread):
     def _put_goto(self, lat, lon, alt_relative_m, change_mode=1):
         """Put one fly-to on the wire. Without change_mode the aircraft takes
         it in GUIDED only, and refuses it in any other mode."""
+        if change_mode:
+            self._modes_asked["GUIDED"] = time.time()
         self.master.mav.command_int_send(
             self.master.target_system,
             self.master.target_component,
@@ -5152,6 +5234,9 @@ class MavlinkLink(QThread):
                 except Exception:
                     pass                    # the time above ends it
 
+    # An answer later than this is to something else.
+    SPEED_ANSWER_S = 10.0
+
     def change_speed(self, speed_mps: float, speed_type: int = 0):
         """
         Change the commanded speed via MAV_CMD_DO_CHANGE_SPEED (id 178).
@@ -5171,6 +5256,7 @@ class MavlinkLink(QThread):
             return
         try:
             with self._send_lock:
+                self._speed_asked = (speed_mps, time.time())
                 self.master.mav.command_long_send(
                     self.master.target_system,
                     self.master.target_component,
@@ -5185,6 +5271,11 @@ class MavlinkLink(QThread):
             self.command_feedback.emit(f"Requested speed change: {speed_mps:.1f} m/s")
         except Exception as e:
             self.command_feedback.emit(f"Failed to change speed: {e}")
+
+    # Accepted here as anywhere, and nothing comes of it: the height is the
+    # stick's in these. Tried on the simulator, each of them.
+    OWN_HEIGHT_MODES = ("CRUISE", "FBWB", "FBWA", "MANUAL", "STABILIZE",
+                        "TRAINING", "ACRO", "AUTOTUNE")
 
     def change_altitude(self, alt_relative_m: float, current_alt_relative_m: float = None, rate_mps: float = 0.0):
         """
@@ -5220,6 +5311,8 @@ class MavlinkLink(QThread):
                 self._put_altitude(alt_relative_m)
             self.command_feedback.emit(
                 f"Requested altitude change: {alt_relative_m:g} m relative"
+                + (f" - {self._vehicle_mode} does not use it"
+                   if self._vehicle_mode in self.OWN_HEIGHT_MODES else "")
             )
         except Exception as e:
             self._alt_order = None
@@ -5315,6 +5408,7 @@ class MavlinkLink(QThread):
 
     def _send_mode(self, mode_name, custom_mode) -> bool:
         """Put one mode request on the wire. True if it went."""
+        self._modes_asked[mode_name] = time.time()
         try:
             with self._send_lock:
                 self.master.mav.command_long_send(
@@ -5380,6 +5474,65 @@ class MavlinkLink(QThread):
         if mode != "AUTO":
             self._start_keeps = None
         self._vehicle_mode = mode
+        self._tell_mode_change(mode, time.time())
+
+    # A press is repeated for MODE_RETRY_FOR_S, and answered after that.
+    ASKED_MODE_S = 15.0
+    # The modes with a button that lights: main.ModePanel's.
+    BUTTON_MODES = ("MANUAL", "FBWA", "CRUISE", "LOITER", "AUTO", "RTL",
+                    "TAKEOFF", "AUTOLAND", "AUTOTUNE", "GUIDED",
+                    "QSTABILIZE", "QHOVER", "QLOITER", "QLAND", "QRTL",
+                    "QAUTOTUNE", "QACRO")
+
+    def _tell_mode_change(self, mode, now):
+        """Put in words a mode the aircraft has gone to by itself.
+
+        The transmitter, a failsafe, a mission that has run out: a button
+        lights up, and for CIRCLE there is not even a button. What was asked
+        for from here is no news. Said once it has been heard twice, so that
+        the old mode, late on a second radio, is not taken for a change.
+        """
+        if mode == self._mode_known:
+            self._mode_news = None
+        elif self._mode_known is None:
+            if mode == "INITIALISING":
+                return
+            self._mode_known = mode
+            if mode not in self.BUTTON_MODES:
+                self.status_text_update.emit(f"The aircraft is in {mode}", 5)
+        elif now - self._modes_asked.get(mode, 0.0) <= self.ASKED_MODE_S:
+            del self._modes_asked[mode]
+            self._mode_known, self._mode_news = mode, None
+        elif mode != self._mode_news:
+            self._mode_news = mode
+        else:
+            self._mode_known, self._mode_news = mode, None
+            self.status_text_update.emit(f"The aircraft changed to {mode}", 5)
+
+    # Shorter than this is a hiccup, and the strip shows it.
+    GPS_LOST_S = 2.0
+
+    def _note_gps_fix(self, fix, now):
+        """Say that the GPS has lost its fix in flight, and has it again.
+
+        One small box went red and nothing else: ArduPlane has no word for
+        it. This message is about the first receiver, and so are the words.
+        """
+        if fix >= mavutil.mavlink.GPS_FIX_TYPE_3D_FIX:
+            if self._gps_lost_said:
+                self.status_text_update.emit("GPS 1 has its fix back", 6)
+            self._gps_had_fix = True
+            self._gps_lost_at = None
+            self._gps_lost_said = False
+        elif self._gps_had_fix and self._heard_armed:
+            if self._gps_lost_at is None:
+                self._gps_lost_at = now
+            elif (not self._gps_lost_said
+                  and now - self._gps_lost_at >= self.GPS_LOST_S):
+                self._gps_lost_said = True
+                self.status_text_update.emit(
+                    "GPS 1 has lost its fix - the position shown may be wrong",
+                    4)
 
     def _drive_mode_request(self, now):
         """Send the outstanding mode again, or give up on it."""
