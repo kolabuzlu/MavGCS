@@ -17,7 +17,6 @@ at BATT_LOW_* and 3 at BATT_CRT_*.
 
 import os
 import sys
-import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,10 +57,10 @@ class Aircraft(Plane):
     def _obey(self, msg):
         t = msg.get_type()
         if t == "COMMAND_LONG" and msg.command == SPEED:
-            # No aircraft answers in the same instant: the word that it was
-            # asked is written after the sending.
-            threading.Timer(0.3, self.say, [M.MAVLink_command_ack_message(
-                SPEED, self.speed_result)]).start()
+            # The quickest answer there is, and given time to be dealt with
+            # before change_speed has gone on.
+            self.say(M.MAVLink_command_ack_message(SPEED, self.speed_result))
+            time.sleep(0.3)
         elif (t == "COMMAND_INT"
               and msg.command == M.MAV_CMD_DO_REPOSITION):
             self.report(mode=GUIDED)

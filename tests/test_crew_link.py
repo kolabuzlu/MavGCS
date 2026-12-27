@@ -16,6 +16,10 @@ on V2.6.0:
    the mission the aircraft was still flying.
 7. A parameter changed outside the parameter window kept its old value there.
 
+8. (Of the corrections themselves, found before they were released.) The
+   window's thread can take an order away between two looks the link's thread
+   has at it. That ended the link, with CONNECTED still up.
+
 And what must never come of it: nothing that can change the mode or the height
 is sent twice. On a poor link it would undo what another hand, or a failsafe,
 has done since and nobody here has heard of.
@@ -23,6 +27,7 @@ has done since and nobody here has heard of.
 
 import os
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -425,6 +430,32 @@ with Link() as it:
     note("back: said once, and the meter is a meter again",
          len([1 for t, _s in it.texts if "is back" in t]) == 1
          and not it.stats[-1].get("silent_s"), it.texts)
+MavlinkLink.LINK_REOPEN_S, reopen_s = 0.3, MavlinkLink.LINK_REOPEN_S
+with Link() as it:
+    hear, broken = it.plane.recv_match, [True]
+
+    def recv_match(*a, **k):
+        if broken:
+            broken.clear()
+            raise ConnectionError("closed by the other end")
+        return hear(*a, **k)
+
+    it.plane.recv_match = recv_match
+    end = time.time() + 6
+    while time.time() < end and not (it.link._multi and it.link._said_connected
+                                     and it.link._links[0].conn is not None):
+        it.beat(0.2)
+    it.beat(1.5)
+    note("broken once, and open again: no silence while it talks",
+         it.link._multi and it.stats and not it.stats[-1].get("silent_s")
+         and not any("No data" in t for t, _s in it.texts), it.texts)
+    it.clean()
+    it.wait(lambda: it.stats and it.stats[-1].get("silent_s"), 4)
+    note("and silent then: the meter knows it there too",
+         it.stats[-1].get("silent_s", 0) >= 1.0
+         and [s for t, s in it.texts if "No data from the aircraft" in t]
+         == [4], (it.stats[-1].get("silent_s"), it.texts))
+MavlinkLink.LINK_REOPEN_S = reopen_s
 
 print("")
 print("5. another aircraft on the same port")
@@ -452,6 +483,16 @@ with Link() as it:
     both()
     note("both there for a while: only the connected one's position is shown",
          set(it.moved) == {(40.1, 50.0)}, sorted(set(it.moved)))
+    it.clean()
+    for _ in range(40):
+        say_as(other, it.plane._heartbeat())
+        say_as(other, position(41.9, -0.2))
+        time.sleep(0.05)
+    note("ours goes silent: said, though the other goes on talking",
+         it.stats[-1].get("silent_s", 0) >= 1.0
+         and any("No data from the aircraft" in t for t, _s in it.texts)
+         and not it.moved, (it.stats[-1].get("silent_s"), it.texts))
+    both()
     it.clean()
     for autopilot in (M.MAV_AUTOPILOT_INVALID, M.MAV_AUTOPILOT_GENERIC):
         say_as(companion, M.MAVLink_heartbeat_message(
@@ -542,6 +583,98 @@ with Link() as it:
     time.sleep(0.2)
     note("one it never held is not added, nor one unchanged told again",
          it.changed == [] and "NOT_READ" not in it.link._params, it.changed)
+
+print("")
+print("8. an order taken away by the other thread, at the worst moment")
+
+
+class TakenAway:
+    """An attribute that is gone after so many looks in one method."""
+
+    def __init__(self):
+        self.value, self.where, self.looks = None, None, 0
+
+    def __get__(self, _link, _cls):
+        if sys._getframe(1).f_code.co_name == self.where:
+            if self.looks <= 0:
+                self.value = None
+            self.looks -= 1
+        return self.value
+
+    def __set__(self, _link, value):
+        self.value = value
+
+
+def alive(it):
+    """Whether the link's thread still does its work."""
+    it.clean()
+    it.plane.report()
+    it.plane.say(position(40.7, 61.0))
+    return it.wait(lambda: (40.7, 61.0) in it.moved, 2)
+
+
+with Link() as it:
+    look = it.link._alt_is_alone
+
+    def pressed_meanwhile():
+        alone = look()
+        if threading.current_thread() is not threading.main_thread():
+            it.link._drop_orders()      # as RTL, pressed at that moment
+        return alone
+
+    it.link._alt_is_alone = pressed_meanwhile
+    it.link.change_altitude(70.0)
+    it.wait(lambda: it.link._alt_order is None, 2)
+    note("Change Altitude answered as a mode is pressed: the link lives on",
+         alive(it))
+with Link() as it:
+    MavlinkLink._goto = taken = TakenAway()
+    del it.link.__dict__["_goto"]       # it would be looked at first
+    it.link._goto = mavlink_link._Order("fly-to", HERE + (120.0,), "LOITER")
+    taken.where, taken.looks = "_run_link", 1
+    it.plane.say(M.MAVLink_command_ack_message(GOTO, 0))
+    it.wait(lambda: taken.looks < 1, 2)
+    note("the same for a Fly to Here", taken.looks < 1 and alive(it))
+with Link() as it:
+    it.link._goto = mavlink_link._Order("fly-to", HERE + (120.0,), "LOITER")
+    taken.where, taken.looks = "change_altitude", 1
+    it.link.change_altitude(80.0)
+    it.wait(lambda: it.alts(), 1)
+    note("Change Altitude as a fly-to ends: it is sent", it.alts() == [80.0],
+         it.said)
+    it.clean()
+    taken.where, taken.looks = "fly_to", 0      # gone before the first look
+    it.link.fly_to(*THERE, 90.0)
+    it.wait(lambda: it.gotos(), 1)
+    note("a Fly to Here dropped as it is made: it is sent",
+         it.gotos() == [THERE + (90.0,)], it.said)
+    del MavlinkLink._goto
+with Link() as it:
+    it.link.upload_and_start_mission(ROUTE, 100.0)
+    it.wait(lambda: it.link._vehicle_mode == "AUTO")
+    look, pressed = it.link._old_mission_is_aboard, []
+
+    def cleared_meanwhile():
+        is_aboard = look()
+        pressed.append(threading.Thread(target=it.link.clear_mission))
+        pressed[0].start()
+        pressed[0].join(0.3)
+        return is_aboard
+
+    it.link._old_mission_is_aboard = cleared_meanwhile
+    it.plane.lose_next["MISSION_CLEAR_ALL"] = 1
+    it.link.upload_and_start_mission(ROUTE[:2], 80.0)
+    end = time.time() + 4
+    while time.time() < end and not it.failed:
+        it.plane.report()
+        it.plane.say(M.MAVLink_mission_current_message(3))
+        time.sleep(0.05)
+    if pressed:
+        pressed[0].join(3)
+    note("Clear, as a Start Mission is given up: the link lives on",
+         bool(pressed) and alive(it))
+    note("and the mission cleared is not taken to be aboard",
+         it.link._mission_aboard is None and it.link._mission_items is None)
 
 print("")
 print("FAILED: " + ", ".join(fails) if fails else "all passed")

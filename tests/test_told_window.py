@@ -338,8 +338,9 @@ print("4. Home Reach")
 clock = Clock()
 app_main.time = clock
 try:
-    def aircraft(airspeed, wind, seconds=20, mode="AUTO", flying=True,
-                 battery=1, bearing=270.0, away=3000.0, wind_from=270.0):
+    def aircraft(airspeed, wind, seconds=45, mode="RTL", flying=True,
+                 battery=1, bearing=270.0, away=3000.0, wind_from=270.0,
+                 over_ground=5.0):
         """What the box says of it: three kilometres east of home, by
         default, with the wind from the west."""
         est = app_main.ReturnHomeEstimator()
@@ -353,12 +354,19 @@ try:
         w.on_home_bearing(bearing)
         w.on_wind(wind_from, wind)
         w.on_nav_target(bearing, 1000.0)
+        go_on(airspeed, seconds, over_ground)
+        return drawn("setReturnHome")[-1]
+
+    def go_on(airspeed, seconds, over_ground=5.0):
+        """Whether it said NO, every half second of this."""
+        said = []
         for _ in range(seconds * 2):
             clock.now += 0.5
             w.on_battery_power(10.0, 1000.0)
-            w.on_vfr(airspeed, 5.0, 0.0)
-        w._push_return_home()
-        return drawn("setReturnHome")[-1]
+            w.on_vfr(airspeed, over_ground, 0.0)
+            w._push_return_home()
+            said.append('"NO"' in drawn("setReturnHome")[-1])
+        return said
 
     def eta():
         return drawn("setEta")[-1]
@@ -377,26 +385,28 @@ try:
     for name, more in (
             ("standing on the ground in that wind", {"flying": False}),
             ("on its rotors", {"mode": "QLOITER"}),
-            ("a few seconds after take-off", {"seconds": 5})):
+            ("half a minute after take-off", {"seconds": 35}),
+            # A quadplane in a mission: its airspeed is the wind's, and its
+            # mode does not say that it hovers.
+            ("hovering in AUTO", {"mode": "AUTO", "over_ground": 1.0,
+                                  "seconds": 300}),
+            ("hovering in GUIDED, on its way at 6 m/s",
+             {"mode": "GUIDED", "over_ground": 6.0, "seconds": 300})):
         text = aircraft(15.0, 18.0, **more)
         note("%s: nothing is claimed, as before" % name,
              "NO" not in text and "OK" not in text and "--" in text, text)
+    aircraft(20.0, 8.0, mode="AUTO", over_ground=20.0)
+    note("nor after flying there: a VTOL landing in AUTO, away from home",
+         not any(go_on(8.0, 300, over_ground=1.0)))
+    text = aircraft(15.0, 18.0, mode="AUTO", over_ground=30.0)
+    note("on its wing in AUTO, with that wind at its back: NO", "NO" in text,
+         text)
     aircraft(22.0, 18.0)
-    clock.now += 0.5
-    w.on_vfr(14.0, 5.0, 0.0)
-    w._push_return_home()
-    text = drawn("setReturnHome")[-1]
     note("slow for a moment, but it has flown faster: no NO from the wind",
-         "NO" not in text, text)
+         not any(go_on(14.0, 1)))
     # Take-off at full throttle, and then down to the speed it cruises at.
     aircraft(27.0, 18.0)
-    said = []
-    for n in range(160):
-        clock.now += 0.5
-        w.on_battery_power(10.0, 1000.0)
-        w.on_vfr(15.0, 5.0, 0.0)
-        w._push_return_home()
-        said.append('"NO"' in drawn("setReturnHome")[-1])
+    said = go_on(15.0, 80)
     note("the climb out counts for a minute, not for the whole flight",
          not any(said[:110]) and all(said[-10:]),
          (said.index(True) / 2.0 if any(said) else None))
@@ -478,8 +488,16 @@ if hasattr(w, "keep_position_in"):
     w.on_ground_track(-1.0, 0.2)
     note("not at every message",
          "40.123456" in kept.read_text(encoding="utf-8"))
+    armed(False)
     w._on_link_gone()
     note("but when the link is lost", "40.2" in kept.read_text("utf-8"))
+    # Another aircraft, on the bench.
+    armed(False)
+    w.on_position(41.5, 28.5, 0.0, 0.0)
+    w.on_ground_track(-1.0, 0.0)
+    w._on_link_gone()
+    note("one that was only looked at does not take its place",
+         "40.2" in kept.read_text("utf-8"))
     # Opened again.
     w._last_lat = w._last_lon = w._last_fix = None
     w.on_qr_requested()

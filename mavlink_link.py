@@ -1178,11 +1178,14 @@ class MavlinkLink(QThread):
                            else "Press Update again.")
                     )
                     if restart:
-                        if self._old_mission_is_aboard():
-                            (self._mission_aboard,
-                             self._mission_items) = self._start_keeps[1:]
-                            self.old_mission_kept = True
-                        self._start_keeps = None
+                        # Together: Clear, on the window's thread, forgets
+                        # the same three.
+                        with self._send_lock:
+                            if self._old_mission_is_aboard():
+                                (self._mission_aboard,
+                                 self._mission_items) = self._start_keeps[1:]
+                                self.old_mission_kept = True
+                            self._start_keeps = None
                         self.mission_start_failed.emit()
 
             # Halfway through the wait with still no answer: ask once more
@@ -1291,10 +1294,13 @@ class MavlinkLink(QThread):
             mtype = msg.get_type()
             if self._from_another_aircraft(msg, mtype):
                 continue
-            if (mtype != "BAD_DATA" and msg.get_srcSystem()
-                    in (self.master.target_system, *self._others)):
-                # Or from itself, under a new number.
-                self._heard_at = time.time()
+            if mtype != "BAD_DATA":
+                src = msg.get_srcSystem()
+                if (src == self.master.target_system
+                        or self._others.get(src) is not None):
+                    # Or from itself, under a new number. Not from one that
+                    # is certainly another aircraft (None).
+                    self._heard_at = time.time()
 
             if mtype == "FILE_TRANSFER_PROTOCOL":
                 # Belongs to the parameter transfer and to nothing else.
@@ -1364,11 +1370,14 @@ class MavlinkLink(QThread):
                                      float(msg.throttle))
 
             elif mtype == "MISSION_ACK":
-                if (self._alt_order is not None
+                # Read once: a mode button can take it away from the window's
+                # thread.
+                order = self._alt_order
+                if (order is not None
                         and self._alt_is_alone()
                         and getattr(msg, "mission_type", 0) == 0):
                     # No upload and no clear to be about: Change Altitude's.
-                    self._order_answered(self._alt_order)
+                    self._order_answered(order)
                     continue
                 # Both lists speak this protocol, so an ACK for the one we
                 # are not uploading is somebody else's business. Older
@@ -1628,10 +1637,11 @@ class MavlinkLink(QThread):
                 if msg.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE:
                     # Whatever it was, it has answered: nothing more to say.
                     self._auto_order = None
+                order = self._goto      # read once, as above
                 if (msg.command == mavutil.mavlink.MAV_CMD_DO_REPOSITION
-                        and self._goto is not None):
+                        and order is not None):
                     # Taken or refused, it arrived: the line above says which.
-                    self._order_answered(self._goto)
+                    self._order_answered(order)
                 if (msg.command == mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED
                         and msg.result
                         != mavutil.mavlink.MAV_RESULT_IN_PROGRESS):
@@ -3066,6 +3076,9 @@ class MavlinkLink(QThread):
             "loss_pct": active.health.loss_pct if active else 0.0,
             "links": out,
             "manual": self._chosen is not None,
+            # Drawn for one link only, opened again after a break. Each of
+            # several says for itself that it is lost.
+            "silent_s": self._note_silence(now) if len(out) == 1 else 0.0,
         })
 
     def apply_stream_rates(self):
@@ -5126,7 +5139,8 @@ class MavlinkLink(QThread):
                 self._goto = _Order(
                     "fly-to", (lat, lon, alt_relative_m), self._vehicle_mode,
                     owed, again)
-                self._put_goto(*self._goto.target)
+                # Not from the order: the link's thread can have dropped it.
+                self._put_goto(lat, lon, alt_relative_m)
             self.command_feedback.emit(
                 f"Sent fly-to: {lat:.6f}, {lon:.6f} @ {alt_relative_m:.0f} m (relative)"
             )
@@ -5254,6 +5268,9 @@ class MavlinkLink(QThread):
         if self.master is None:
             self.command_feedback.emit("Not connected - can't change speed")
             return
+        # Said before it is sent: a refusal can be back before the next line
+        # here is reached, and must not be covered by this.
+        self.command_feedback.emit(f"Requested speed change: {speed_mps:.1f} m/s")
         try:
             with self._send_lock:
                 self._speed_asked = (speed_mps, time.time())
@@ -5268,7 +5285,6 @@ class MavlinkLink(QThread):
                     0,   # 0 = absolute (not relative)
                     0, 0, 0,
                 )
-            self.command_feedback.emit(f"Requested speed change: {speed_mps:.1f} m/s")
         except Exception as e:
             self.command_feedback.emit(f"Failed to change speed: {e}")
 
@@ -5301,10 +5317,10 @@ class MavlinkLink(QThread):
                         or self._clear_answer_by is not None
                         or self._clear_mission_deadline is not None):
                     self._alt_acks_due += 1
-                if self._goto is not None:
+                order = self._goto      # read once: see MISSION_ACK
+                if order is not None:
                     # Where it is being sent, it is to be at this height.
-                    self._goto.target = (
-                        self._goto.target[:2] + (alt_relative_m,))
+                    order.target = order.target[:2] + (alt_relative_m,)
                 if self._alt_is_alone():
                     self._alt_order = _Order(
                         "altitude change", alt_relative_m, self._vehicle_mode)

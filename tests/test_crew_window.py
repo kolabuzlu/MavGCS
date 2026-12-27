@@ -338,6 +338,42 @@ mode("LOITER")                          # only now
 mode("GUIDED")
 note("a mode still on its way when it was pressed does not take it away",
      not drawn("clearFlownTarget"))
+
+
+class Later:
+    """time, as main.py sees it, with a hand to move it."""
+
+    now = 1000.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        return self.now
+
+
+app_main.time = Later()
+later = app_main.time
+page.clear()
+mode("AUTO")
+w.on_fly_to_here(40.0, 29.0)
+later.now += 2
+mode("AUTO")
+later.now += 28                         # not a word from it all this time
+mode("GUIDED")
+note("GUIDED heard late, over a silent radio: it stays",
+     not drawn("clearFlownTarget"))
+mode("AUTO")
+page.clear()
+w.on_fly_to_here(40.0, 29.0)
+for _ in range(30):                     # it never took that
+    later.now += 1
+    mode("AUTO")
+mode("GUIDED")
+note("GUIDED long after one it did not take: it goes",
+     len(drawn("clearFlownTarget")) == 1)
+app_main.time = time
+page.clear()
 w._reset_vehicle_state()
 mode("GUIDED")
 note("nor does a connection", not drawn("clearFlownTarget"))

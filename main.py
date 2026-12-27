@@ -613,6 +613,40 @@ def leg_leaves_fence(a, b, fence):
     return False
 
 
+class KeptUp:
+    """The best speed kept up for ten seconds, in the last minute."""
+
+    FOR_S = 10.0
+    LATELY_S = 60.0
+
+    def __init__(self):
+        self._now = []              # (monotonic seconds, m/s)
+        self._means = []            # (monotonic seconds, the mean of those)
+
+    def add(self, mps):
+        now = time.monotonic()
+        while self._means and now - self._means[0][0] > self.LATELY_S:
+            self._means.pop(0)
+        self._now.append((now, mps))
+        if now - self._now[0][0] < self.FOR_S:
+            return
+        while now - self._now[1][0] >= self.FOR_S:
+            self._now.pop(0)
+        self._means.append(
+            (now, sum(v for _, v in self._now) / len(self._now)))
+
+    def clear(self):
+        self._now.clear()
+        self._means.clear()
+
+    def best(self):
+        return max((v for _, v in self._means), default=0.0)
+
+    def seconds(self):
+        """How much of the last minute it knows of."""
+        return self._means[-1][0] - self._means[0][0] if self._means else 0.0
+
+
 class ReturnHomeEstimator:
     """Can the aircraft still reach home on what is left in the pack?
 
@@ -691,11 +725,20 @@ class ReturnHomeEstimator:
     _SEVERITY = {"no": 0, "marginal": 1, "yes": 2}
 
     # The wind is only called too strong against the best speed the aircraft
-    # has kept up for this long, lately. Against the speed of the moment, a
-    # slow turn into a gust would have been a NO; and against the whole
-    # flight, the climb out at full throttle would have hidden every one.
-    SPEED_WINDOW_S = 10.0
-    LATELY_S = 60.0
+    # has kept up lately (KeptUp). Against the speed of the moment, a slow
+    # turn into a gust would have been a NO; and against the whole flight,
+    # the climb out at full throttle would have hidden every one. Not in the
+    # first half minute: it is still gaining speed.
+    KNOWN_FOR_S = 30.0
+
+    # A quadplane hovers in AUTO and in GUIDED too, and says so nowhere: its
+    # airspeed is the wind's then, which would read as a wind it cannot beat.
+    # In all but these modes it has to be seen to get along, faster than one
+    # goes on its rotors, before there is any talk of that.
+    WING_MODES = ("MANUAL", "STABILIZE", "TRAINING", "ACRO", "FBWA", "FBWB",
+                  "CRUISE", "AUTOTUNE", "LOITER", "CIRCLE", "RTL", "TAKEOFF",
+                  "AUTOLAND")
+    NO_HOVER_MPS = 8.0
 
     # MAV_BATTERY_CHARGE_STATE: critical, and emergency.
     BATTERY_CRITICAL = (3, 4)
@@ -703,9 +746,9 @@ class ReturnHomeEstimator:
     def __init__(self):
         self.battery_state = 0      # as the aircraft itself calls it
         self.flying = False
-        self.hovering = False
-        self._speeds = []           # (monotonic seconds, m/s)
-        self._kept_up = []          # (monotonic seconds, m/s over the last 10)
+        self.mode = None
+        self._airspeeds = KeptUp()
+        self._groundspeeds = KeptUp()
         self.capacity_mah = None
         self.reserve_mah = 0.0
         self.consumed_mah = None
@@ -746,31 +789,29 @@ class ReturnHomeEstimator:
 
     def set_airspeed(self, mps):
         self.airspeed_mps = mps
-        if not self.flying or self.hovering:
-            self._speeds.clear()
-            self._kept_up.clear()
-            return
-        now = time.monotonic()
-        while self._kept_up and now - self._kept_up[0][0] > self.LATELY_S:
-            self._kept_up.pop(0)
-        self._speeds.append((now, mps))
-        if now - self._speeds[0][0] < self.SPEED_WINDOW_S:
-            return
-        while now - self._speeds[1][0] >= self.SPEED_WINDOW_S:
-            self._speeds.pop(0)
-        self._kept_up.append(
-            (now, sum(v for _, v in self._speeds) / len(self._speeds)))
+        if self.flying and not self.hovering():
+            self._airspeeds.add(mps)
+
+    def set_groundspeed(self, mps):
+        if self.flying and not self.hovering():
+            self._groundspeeds.add(mps)
 
     def set_flying(self, flying):
         """In the air, by the aircraft's own word."""
         self.flying = flying
         if not flying:
-            self._speeds.clear()
-            self._kept_up.clear()
+            self._airspeeds.clear()
+            self._groundspeeds.clear()
 
-    def set_hovering(self, hovering):
-        """On its rotors, where the airspeed is only the wind."""
-        self.hovering = hovering
+    def set_mode(self, mode):
+        self.mode = mode
+        if self.hovering():
+            self._airspeeds.clear()
+            self._groundspeeds.clear()
+
+    def hovering(self):
+        """On its rotors for certain."""
+        return self.mode is not None and self.mode.startswith("Q")
 
     def set_battery_state(self, state):
         self.battery_state = state
@@ -798,10 +839,14 @@ class ReturnHomeEstimator:
         """Whether the wind keeps the aircraft from getting anywhere on this
         bearing, at the best speed it has flown lately. False unless it is
         known."""
-        best = max((v for _, v in self._kept_up), default=0.0)
-        if (not self.flying or self.hovering or bearing_deg is None
+        best = self._airspeeds.best()
+        if (not self.flying or self.hovering() or bearing_deg is None
+                or self._airspeeds.seconds() < self.KNOWN_FOR_S
                 or best < self.MIN_AIRSPEED_MPS
                 or self.wind_from_deg is None or self.wind_speed_mps is None):
+            return False
+        if (self.mode not in self.WING_MODES
+                and self._groundspeeds.best() < self.NO_HOVER_MPS):
             return False
         gs = self._groundspeed(best, bearing_deg)
         return gs is None or gs < self.MIN_GROUNDSPEED_MPS
@@ -4960,6 +5005,9 @@ class MainWindow(QMainWindow):
         self._last_fix = None
         self._position_file = None
         self._position_saved_at = float("-inf")
+        # Whether this is of a flight: an aircraft only looked at on the
+        # bench must not take the place of the one still lying in a field.
+        self._fix_flown = False
         self._wp_bearing = None
         # Can it still get home on what is left in the pack?
         self._return_home = ReturnHomeEstimator()
@@ -5879,12 +5927,15 @@ class MainWindow(QMainWindow):
             return
         self._last_fix["speed"] = groundspeed
         self._last_fix["course"] = course_deg
+        if self._armed:
+            self._fix_flown = True
         if (self._armed and time.monotonic() - self._position_saved_at
                 >= self.POSITION_SAVE_S):
             self._save_position()
 
     def _save_position(self):
-        if self._position_file is not None and self._last_fix is not None:
+        if (self._position_file is not None and self._last_fix is not None
+                and self._fix_flown):
             self._position_saved_at = time.monotonic()
             write_position(self._position_file, self._last_fix)
 
@@ -6480,6 +6531,7 @@ class MainWindow(QMainWindow):
         self.horizon.set_airspeed(airspeed)
         self.horizon.set_climb(climb)
         self._return_home.set_airspeed(airspeed)
+        self._return_home.set_groundspeed(groundspeed)
         if throttle is not None:
             self.horizon.set_throttle(throttle)
         self._last_groundspeed = groundspeed
@@ -6511,7 +6563,9 @@ class MainWindow(QMainWindow):
             return None
         return self.link
 
-    # On the slowest link the GUIDED a fly-to brings is heard by then.
+    # On the slowest link the GUIDED a fly-to brings is heard by then: an
+    # aircraft still heard in another mode has not taken it. One not heard
+    # at all may well have.
     FLY_TO_TAKEN_S = 12.0
 
     def on_mode_requested(self, mode_name):
@@ -6572,18 +6626,20 @@ class MainWindow(QMainWindow):
             self._battery_pct = status_dict["battery_remaining"]
         self._flight_stats.on_status(status_dict)
         if "mode" in status_dict:
-            if (status_dict["mode"] == "GUIDED"
-                    and self._mode not in (None, "GUIDED")):
+            if status_dict["mode"] != "GUIDED":
+                if (self._fly_to_at is not None and time.monotonic()
+                        - self._fly_to_at > self.FLY_TO_TAKEN_S):
+                    self._fly_to_at = None
+            elif self._mode not in (None, "GUIDED"):
                 # Into GUIDED by a fly-to it goes to the pin. By the button
                 # or the transmitter it circles where it is, and the pin of
                 # the last fly-to went on claiming to be its target.
-                if (self._fly_to_at is None or time.monotonic()
-                        - self._fly_to_at > self.FLY_TO_TAKEN_S):
+                if self._fly_to_at is None:
                     self.map_view.clear_flown_target()
                 self._fly_to_at = None
             self.mode_panel.set_active_mode(status_dict["mode"])
             self._mode = status_dict["mode"]
-            self._return_home.set_hovering(self._mode.startswith("Q"))
+            self._return_home.set_mode(self._mode)
             self._push_eta()
             self._mark_active_waypoint()
             self._set_act_ready(self._mode == "AUTO")
@@ -8066,6 +8122,7 @@ class MainWindow(QMainWindow):
         # through here one after the other, the second with nothing armed.
         self._lost_armed = self._lost_armed or self._armed
         self._save_position()
+        self._fix_flown = False
         self._armed = False
         self._ready_to_arm = False
         # Same reason the EKF and Vibe flags go: a strip of green lights
