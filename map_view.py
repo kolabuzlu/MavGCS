@@ -1053,11 +1053,23 @@ function wpAltText(m) {
         + (wpIsDirty(m) ? ' *' : '');
 }
 
+// The aircraft says it has no terrain data. A height above the ground is
+// flown against its own, not ours: without any, a point measured from the
+// terrain was marked "120m agl" in a calm green, and flown 120 m above home.
+var vehicleLacksTerrain = false;
+var WP_NO_TERRAIN = 'no terrain data';
+
+function setVehicleLacksTerrain(on) {
+    vehicleLacksTerrain = on;
+    refreshWaypointIcons();
+}
+
 // How far above the ground a waypoint sits, once Python has worked it
 // out. Blank until then, and blank for a point with no terrain data -
 // which is not the same as a clearance of zero and must not look like
 // one.
 function wpAglText(m) {
+    if (vehicleLacksTerrain && m._wpFrame === 'TERRAIN') return WP_NO_TERRAIN;
     if (m._clearance === null || m._clearance === undefined) return '';
     // Negative carries its own minus sign, so both cases read the same
     // way: the height above the ground, which for a point inside a hill
@@ -1095,6 +1107,7 @@ function noteMissionSending(sent) {
 // is what was sent, not what the marker says by now: an altitude edited in
 // between was shown as live, and the aircraft flew the old one.
 function markMissionSent() {
+    replacedLayers = [];
     for (var i = 0; i < sentLayers.length; i++) {
         var m = sentLayers[i];
         if (m && m._wpId) {
@@ -1576,6 +1589,7 @@ function retryFailedTiles() {
 [googleHybrid, osmStreets, esriWorldImagery, esriHybridImagery,
  esriHybridLabels, openTopo].forEach(function (l) {
     l.on('tileerror', function () { tilesFailed = true; });
+    l.on('tileload', saveTileAgain);
 });
 window.addEventListener('online', retryFailedTiles);
 setInterval(retryFailedTiles, TILE_RETRY_MS);
@@ -1739,6 +1753,9 @@ var allWaypointLayers = [waypointLine];
 // The batch currently sitting on the vehicle. Sending a new mission
 // replaces it, on the map as well as on the aircraft.
 var sentLayers = [];
+// The one before it, taken off the map for the one just sent, until the
+// aircraft has taken that. See uncommitWaypoints.
+var replacedLayers = [];
 
 // Where the vehicle will return to. Drawn beneath the aircraft and the
 // waypoints - it is a reference point, not something you interact with, and
@@ -1880,7 +1897,9 @@ function waypointIcon(number, sent, altText, dirty, belowTerrain, aglText,
     var agl = '';
     if (aglText) {
         agl = '<div class="wp-agl-label"' +
-              (belowTerrain ? ' style="color:#ff8a80"' : '') + '>' +
+              (belowTerrain ? ' style="color:#ff8a80"'
+               : aglText === WP_NO_TERRAIN ? ' style="color:#ffc107"'
+               : '') + '>' +
               aglText + '</div>';
     }
     // A landing or a loiter is marked by a badge rather than a colour:
@@ -2855,6 +2874,7 @@ function commitWaypoints() {
         var at = allWaypointLayers.indexOf(sentLayers[i]);
         if (at >= 0) { allWaypointLayers.splice(at, 1); }
     }
+    replacedLayers = sentLayers;
     sentLayers = waypointMarkers.slice();
     sentLayers.push(waypointLine);
 
@@ -2879,8 +2899,9 @@ function commitWaypoints() {
 
 // commitWaypoints taken back: a Start Mission that never got through. The
 // points are the current queue again, yellow, as [[id, altitude or null,
-// type], ...] says they were before it.
-function uncommitWaypoints(points) {
+// type], ...] says they were before it. With oldIsAboard the aircraft is
+// still flying the mission it was, and that one is on the map again too.
+function uncommitWaypoints(points, oldIsAboard) {
     var byId = {};
     for (var i = 0; i < points.length; i++) { byId[points[i][0]] = points[i]; }
     var markers = [], line = null;
@@ -2910,7 +2931,12 @@ function uncommitWaypoints(points) {
         markers.push(waypointMarkers[k]);
     }
     waypointMarkers = markers;
-    sentLayers = [];
+    sentLayers = oldIsAboard ? replacedLayers : [];
+    replacedLayers = [];
+    for (var n = 0; n < sentLayers.length; n++) {
+        map.addLayer(sentLayers[n]);
+        allWaypointLayers.push(sentLayers[n]);
+    }
     wpDefaultAlt = null;
     refreshWaypointIcons();
 }
@@ -2924,6 +2950,7 @@ function clearWaypoints() {
     allWaypointLayers = [];
     waypointMarkers = [];
     sentLayers = [];
+    replacedLayers = [];
     waypointLine = L.polyline([], {color: WP_DRAFT, weight: 2, dashArray: '6,6'}).addTo(map);
     allWaypointLayers.push(waypointLine);
 }
@@ -2950,6 +2977,29 @@ function clearTileCache() {
     if (bridge) {
         bridge.tileCacheClearRequested();
     }
+}
+
+// The saved map has been cleared. This page keeps the tiles it has shown for
+// a day, so the same places came from here and were never asked for, nor
+// saved, again: gone at the next start, and black without internet. So a tile
+// shown after that is asked for once more, unseen and under another address,
+// for the program to save it. What is on the screen is not touched by it.
+var tileGeneration = 0;
+var tilesSavedAgain = {};
+var savesTiles = false;
+function forgetSavedTiles() {
+    tileGeneration++;
+    tilesSavedAgain = {};
+}
+
+function saveTileAgain(e) {
+    var url = e.tile.src;
+    if (!tileGeneration || !savesTiles || url.indexOf('/t/') < 0
+        || tilesSavedAgain[url]) return;
+    tilesSavedAgain[url] = true;
+    var unseen = new Image();
+    unseen.onerror = function () { delete tilesSavedAgain[url]; };
+    unseen.src = url + '?' + tileGeneration;
 }
 
 function fmtSize(bytes) {
@@ -2987,6 +3037,7 @@ function _renderCacheRow(fillId, textId, tiles, usedBytes, limitBytes) {
 
 // Both pushed from Python (see MapView.update_cache_stats).
 function setTileCacheStats(tiles, usedBytes, limitBytes) {
+    savesTiles = limitBytes > 0;
     _renderCacheRow('tc-fill', 'tc-text', tiles, usedBytes, limitBytes);
 }
 
@@ -3012,6 +3063,17 @@ function clearTarget() {
         map.removeLayer(targetMarker);
         targetMarker = null;
     }
+}
+
+// The aircraft has been sent to the pin on the map ...
+function markTargetFlown() {
+    if (targetMarker) { targetMarker._flown = true; }
+}
+
+// ... and now flies to somewhere else in GUIDED. A pin only just put there,
+// for the next Fly to Here, is not about that and stays.
+function clearFlownTarget() {
+    if (targetMarker && targetMarker._flown) { clearTarget(); }
 }
 
 // ---- Weather radar overlay ------------------------------------------------
@@ -3425,6 +3487,10 @@ var apSlope = 0;
 // and history is known - it climbed and descended, and a straight line
 // would be inventing a flight that was never flown.
 var apHistory = null;
+// How far along the slice the aircraft has flown since it was read. The
+// ground is read seconds apart, and over a rising slope the number for right
+// here was that of where the aircraft had been: 697 m, and 617 m was real.
+var apMoved = 0;
 
 var AP_L = 34, AP_R = 292, AP_T = 30, AP_B = 116;   // the plot box
 
@@ -3449,10 +3515,11 @@ function setAglProfile(elevs, behindM, aheadM) {
     drawAglProfile();
 }
 
-function setAglAltitude(amsl, slope, history) {
+function setAglAltitude(amsl, slope, history, movedM) {
     apAmsl = amsl;
     apSlope = slope || 0;
     apHistory = history || null;
+    apMoved = movedM || 0;
     drawAglProfile();
 }
 
@@ -3632,26 +3699,40 @@ function drawAglProfile() {
     // the smallest gap anywhere ahead - measured against the path the
     // aircraft is on, not against its present altitude held level, so a
     // descent towards rising ground reads as the problem it is.
-    var mid = null, worst = null, worstGap = null;
+    var worst = null, worstGap = null, unknownAhead = false;
     for (i = 0; i < n; i++) {
-        if (rel[i] === null) { continue; }
-        if (mid === null || Math.abs(distOf(i)) < Math.abs(distOf(mid))) { mid = i; }
+        if (rel[i] === null) {
+            if (distOf(i) >= 0) { unknownAhead = true; }
+            continue;
+        }
         if (distOf(i) >= 0) {
             var gap = apSlope * distOf(i) - rel[i];
             if (worstGap === null || gap < worstGap) { worstGap = gap; worst = i; }
         }
     }
     var aglEl = document.getElementById('ap-agl');
-    aglEl.textContent = (mid === null) ? '--' : Math.round(-rel[mid]) + ' m';
+    // Between the two samples it is over now; one of them, if the other is
+    // not known; and no number over ground that nobody knows.
+    var here = Math.max(0, Math.min(n - 1,
+                                    (apMoved + apBehind) / span * (n - 1)));
+    var i0 = Math.floor(here), i1 = Math.min(n - 1, i0 + 1);
+    var under = rel[i0] === null ? rel[i1] : rel[i1] === null ? rel[i0]
+        : rel[i0] + (rel[i1] - rel[i0]) * (here - i0);
+    aglEl.textContent = (under === null) ? '--' : Math.round(-under) + ' m';
     var aheadEl = document.getElementById('ap-ahead');
     aheadEl.setAttribute('class', 'ap-ahead');
     if (worst === null) {
         aheadEl.textContent = '--';
     } else {
         var clear = worstGap;
-        aheadEl.textContent = '▸ ' + Math.round(clear) + ' m';
+        // With a "?" where part of the way is not known: the gap to the
+        // ground that is known is not the smallest there is.
+        aheadEl.textContent = '▸ ' + Math.round(clear) + ' m'
+            + (unknownAhead ? ' ?' : '');
         if (clear <= 0) { aheadEl.setAttribute('class', 'ap-ahead bad'); }
-        else if (clear < 50) { aheadEl.setAttribute('class', 'ap-ahead warn'); }
+        else if (clear < 50 || unknownAhead) {
+            aheadEl.setAttribute('class', 'ap-ahead warn');
+        }
     }
 }
 
@@ -3757,11 +3838,16 @@ function trBuildTerrainGeometry() {
     document.getElementById('tr-mode-btn').textContent = trPredictive ? 'PRED' : 'REL';
 }
 
+// Ground nobody knows, past the edge of the stored terrain. Unpainted it
+// looked just like ground far below.
+var TR_UNKNOWN = 'rgba(150,160,170,0.45)';
+
 function trRenderTerrainRadar() {
     if (!trFan || !trFan.cellEls) return;
     for (var i = 0; i < trFan.cellEls.length; i++) {
         var c = trFan.cellEls[i];
-        var fill = trColorFor(c.elev, c.dist);
+        var fill = (c.elev === null || c.elev === undefined)
+            ? TR_UNKNOWN : trColorFor(c.elev, c.dist);
         if (fill) {
             c.el.setAttribute('fill', fill);
             c.el.style.display = '';
@@ -4241,6 +4327,23 @@ class MapView(QWebEngineView):
     def clear_target(self):
         self._run_js("clearTarget();")
 
+    def mark_target_flown(self):
+        """The aircraft has been sent to the pin on the map."""
+        self._run_js("markTargetFlown();")
+
+    def clear_flown_target(self):
+        """It flies to somewhere else now: take that pin away."""
+        self._run_js("clearFlownTarget();")
+
+    def set_vehicle_lacks_terrain(self, on: bool):
+        """The aircraft says it has no terrain data, or that it has."""
+        self._run_js("setVehicleLacksTerrain(%s);" % ("true" if on else "false"))
+
+    def forget_saved_tiles(self):
+        """The saved map was cleared: have what is shown from now on saved
+        again."""
+        self._run_js("forgetSavedTiles();")
+
     def set_waypoint_mode(self, enabled: bool):
         self._run_js(f"setWaypointMode({'true' if enabled else 'false'});")
 
@@ -4263,18 +4366,19 @@ class MapView(QWebEngineView):
             % (json.dumps(elevations), behind_m, ahead_m))
 
     def set_agl_altitude(self, amsl: float, slope: float = 0.0,
-                         history=None):
+                         history=None, moved_m: float = 0.0):
         """Where the aircraft is, where it is going, and where it has been.
 
         `slope` is metres of height gained per metre travelled along the
         track, so the panel can draw where the aircraft will be rather
         than only where it is. `history` is [[metres astern, altitude
         AMSL], ...] oldest first - the climb and descent actually flown,
-        which is what the line behind is drawn through.
+        which is what the line behind is drawn through. `moved_m` is how
+        far along it the aircraft has flown since the ground was read.
         """
         self._run_js(
-            "setAglAltitude(%.2f, %.6f, %s);"
-            % (amsl, slope, json.dumps(history or [])))
+            "setAglAltitude(%.2f, %.6f, %s, %.1f);"
+            % (amsl, slope, json.dumps(history or []), moved_m))
 
     def clear_agl_profile(self):
         self._run_js("clearAglProfile();")
@@ -4308,11 +4412,12 @@ class MapView(QWebEngineView):
         """A Start Mission failed, and the points stay on the map as sent."""
         self._run_js("markMissionUnsent();")
 
-    def uncommit_waypoints(self, waypoints):
-        """A Start Mission failed: the points are only drawn again."""
-        self._run_js("uncommitWaypoints(%s);" % json.dumps(
+    def uncommit_waypoints(self, waypoints, old_is_aboard=False):
+        """A Start Mission failed: the points are only drawn again. The
+        mission before them is back as well if the aircraft still has it."""
+        self._run_js("uncommitWaypoints(%s, %s);" % (json.dumps(
             [[w["id"], w["alt"], w.get("cmd", "WAYPOINT"), w.get("frame")]
-             for w in waypoints]))
+             for w in waypoints]), "true" if old_is_aboard else "false"))
 
     def mark_mission_sent(self):
         """The vehicle has accepted the mission: edited altitudes are live."""

@@ -628,6 +628,8 @@ class TerrainRadarWorker(QThread):
     # nothing, so they are combined where they are drawn rather than
     # re-sampling the hillside every time the aircraft moves a metre.
     profile_ready = Signal(list, float, float)
+    # Where that was read from, and along which course: just before it.
+    profile_at = Signal(float, float, float)
     # Behind is short: it is there for context - whether the ground has
     # been rising or falling - not for planning, which is all ahead.
     PROFILE_BEHIND_FRAC = 0.35
@@ -723,9 +725,11 @@ class TerrainRadarWorker(QThread):
                     # the fan just read - the track runs up the middle of
                     # it, so this is nearly free.
                     behind = self._range_m * self.PROFILE_BEHIND_FRAC
+                    along = heading if course is None else course
                     prof = provider.track_profile(
-                        lat, lon, heading if course is None else course,
+                        lat, lon, along,
                         behind, self._range_m, self.PROFILE_SAMPLES)
+                    self.profile_at.emit(lat, lon, along)
                     self.profile_ready.emit(prof, behind, self._range_m)
                 except Exception:
                     pass

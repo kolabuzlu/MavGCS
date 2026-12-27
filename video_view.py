@@ -98,7 +98,7 @@ import subprocess
 import sys
 import time
 
-from PySide6.QtCore import QPoint, QThread, Qt, Signal
+from PySide6.QtCore import QPoint, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton,
@@ -558,6 +558,12 @@ class FloatingVideo(QWidget):
         self.close_btn.clicked.connect(self._closed)
         top.addWidget(self.close_btn)
         top.addStretch(1)
+        # Only while the picture stands still: this may be all of the video
+        # that is on the screen.
+        self.stalled = QLabel()
+        self.stalled.setStyleSheet("color: #e6a23c; font-size: 11px;")
+        self.stalled.hide()
+        top.addWidget(self.stalled)
         layout.addLayout(top)
 
         self.view = QLabel("Video off")
@@ -598,6 +604,12 @@ class FloatingVideo(QWidget):
         """Back to saying nothing is playing, rather than a frozen frame."""
         self.view.clear()          # drops the pixmap; setText alone may not
         self.view.setText("Video off")
+        self.set_stalled(0.0)
+
+    def set_stalled(self, seconds):
+        """No picture for this long, or 0: it moves."""
+        self.stalled.setText("no picture for %.0f s" % seconds)
+        self.stalled.setVisible(seconds > 0)
 
     def _closed(self):
         self.hide()
@@ -649,7 +661,13 @@ class VideoWindow(QWidget):
         self._leaving = []      # stopped, and still winding up: see shutdown
         self._frames = 0
         self._since = 0.0
+        self._last_frame = None     # when the last picture came, if any has
+        self._stalled = False       # and whether it was said that none does
         self._names = []
+        self._watch = QTimer(self)
+        self._watch.setInterval(1000)
+        self._watch.timeout.connect(self._watch_picture)
+        self._watch.start()
 
         # Quitting is the one ordering closeEvent cannot cover: the
         # program can end with this window still open, and then nothing
@@ -911,6 +929,7 @@ class VideoWindow(QWidget):
         self._reader = reader
         self._frames = 0
         self._since = time.monotonic()
+        self._last_frame, self._stalled = None, False
         reader.start()
         self.start_btn.setText("Stop")
         self._say("Opening %s ..." % what)
@@ -993,7 +1012,32 @@ class VideoWindow(QWidget):
             # release the device rather than capture into nowhere.
             self._stop()
 
+    # A network camera that stops sending raises no error for half a minute:
+    # the last picture stood there under "26 fps".
+    STALLED_S = 5.0
+
+    def _watch_picture(self):
+        """Once a second: say so when the picture has stopped."""
+        if self._reader is None or self._last_frame is None:
+            return
+        still = time.monotonic() - self._last_frame
+        if still < self.STALLED_S:
+            return
+        self._stalled = True
+        self._say("%s  -  no picture for %.0f s"
+                  % (self.status.text().split("  -  ")[0], still))
+        if self._floating is not None:
+            self._floating.set_stalled(still)
+
     def _show_frame(self, image):
+        self._last_frame = time.monotonic()
+        if self._stalled:
+            # Moving again, with its rate counted from here.
+            self._stalled = False
+            self._say(self.status.text().split("  -  ")[0])
+            if self._floating is not None:
+                self._floating.set_stalled(0.0)
+            self._frames, self._since = 0, self._last_frame
         self._frames += 1
         if self._floating is not None and self._floating.isVisible():
             self._floating.show_frame(image)

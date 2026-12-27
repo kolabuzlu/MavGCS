@@ -108,7 +108,9 @@ class _Handler(BaseHTTPRequestHandler):
         pass  # stay out of stdout; tiles are far too chatty to log
 
     def do_GET(self):
-        parts = self.path.strip("/").split("/")
+        # What follows a "?" only makes the address a new one to the page,
+        # after Clear: see saveTileAgain.
+        parts = self.path.split("?")[0].strip("/").split("/")
 
         # /lib/... - Leaflet itself, served locally. It used to come from a
         # CDN, which meant that with no internet the library never loaded

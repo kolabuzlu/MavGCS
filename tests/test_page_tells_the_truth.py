@@ -426,8 +426,8 @@ class Window:
         telemetry = map_view = Anything()
     view_stack = type("Stack", (), {"currentIndex": lambda self: 0})()
     _last_pos_time = _last_amsl_alt = _last_groundspeed = _last_climb = None
-    _note_interval = _record_hud_state = _record_agl_history = \
-        lambda self, *_a: None
+    _push_agl_altitude = _note_interval = _record_hud_state = \
+        _record_agl_history = lambda self, *_a: None
 
 
 import main as app_main
