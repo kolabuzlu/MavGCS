@@ -79,3 +79,4 @@ one first tagged.
 | V2.5.5 | `5548d7e3b0` | 2026-12-26 | 17 bugs from the full review of V2.5.4: missions, fence, battery, traffic, updater; a comma is a decimal point in every number box. Windows only |
 | V2.5.6 | `520dd021b0` | 2026-12-27 | The rest of the full review of V2.5.4, RTL winning over a Start Mission still on its way, and four faults from the final check against V2.5.4. Both platforms |
 | V2.6.0 | `9d57cd526b` | 2026-12-27 | Active WP: ACT in a waypoint's popup flies to that waypoint now, in AUTO only. Both platforms |
+| V2.6.1 | `5df81b7d16` | 2026-12-28 | 16 faults found by flying V2.6.0 as a ground crew, 14 things the pilot is now told, and seven corrections from the last check. Both platforms |
