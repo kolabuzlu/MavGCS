@@ -6,6 +6,7 @@ Bug fixes and improvements.
 ## V2.6.1 - Bug fixes and improvements.
 
 ## V2.6.0 - Active WP button added.
+Bug fixes and improvements.
 
 ## V2.5.6 - Bug fixes and improvements.
 
