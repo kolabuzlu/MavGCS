@@ -659,7 +659,7 @@ LEAFLET_HTML = """
            title="Click the map to place fence corners, then Done"
            >Geofence</label>
     <button id="fence-done" onclick="finishFence();" disabled
-            title="Send the fence and switch it on, with RTL on breach"
+            title="Send the fence and switch it on, with RTL on breach.&#10;Nothing drawn: switch the stored one on again."
             style="background: rgba(255,255,255,0.12); color: #fff;
                    border: 1px solid rgba(255,255,255,0.25); border-radius: 3px;
                    font-family: sans-serif; font-size: 11px; padding: 1px 6px;
@@ -2595,7 +2595,17 @@ function setFenceDrawing(on) {
 
 function refreshFenceButtons() {
     var done = document.getElementById('fence-done');
-    if (done) { done.disabled = fencePoints.length < 3; }
+    if (done) {
+        done.disabled = fencePoints.length < 3 && !fenceCanGoOnAgain();
+    }
+}
+
+// The fence on the map is the aircraft's and off, and none is being drawn:
+// Done switches that one on again. The user's wish, 2026-12-28.
+var fenceStoredOff = false;
+
+function fenceCanGoOnAgain() {
+    return fenceStoredOff && !!fenceLive && fencePoints.length === 0;
 }
 
 function addFenceCorner(lat, lon) {
@@ -2615,6 +2625,11 @@ function addFenceCorner(lat, lon) {
 }
 
 function finishFence() {
+    if (fenceCanGoOnAgain()) {
+        setFenceDrawing(false);
+        bridge.fenceOnAgain();
+        return;
+    }
     if (fencePoints.length < 3) { return; }
     bridge.fenceRequested(JSON.stringify(fencePoints));
     setFenceDrawing(false);
@@ -2687,6 +2702,8 @@ function takeFenceOff() {
     }
     fenceNotSent = false;
     fenceInDoubt = false;
+    fenceStoredOff = false;
+    refreshFenceButtons();
 }
 
 // Called once the aircraft has accepted it: the dashed drawing becomes a
@@ -2716,6 +2733,7 @@ function setFenceAccepted(pts) {
     fenceArmed = false;
     fenceNotSent = false;
     fenceInDoubt = false;
+    fenceStoredOff = false;
     refreshFenceButtons();
 }
 
@@ -2780,6 +2798,8 @@ function setFenceFailed(reason, wiped, unsure) {
         wiped = true;
     }
     fenceArmed = false;
+    fenceStoredOff = false;
+    refreshFenceButtons();
     if (wiped) { fenceNotSent = true; } else { fenceInDoubt = true; }
     fenceLive.setStyle({color: '#d32f2f', weight: 3, dashArray: '6,5',
                         fillOpacity: 0.06});
@@ -2866,6 +2886,8 @@ function showReadFence(zones) {
     fenceArmed = false;
     fenceNotSent = false;
     fenceInDoubt = false;
+    fenceStoredOff = false;
+    refreshFenceButtons();
     if (!zones.length) { return; }
     var shapes = [];
     for (var i = 0; i < zones.length; i++) {
@@ -2894,10 +2916,13 @@ var READ_FENCE_LABELS = {
     ignored: 'GEOFENCE NOT IN FORCE - FENCE_TYPE leaves it out',
     unknown: 'GEOFENCE - no answer whether it is ON',
     reported: 'GEOFENCE - the aircraft says a fence is ON (FENCE_ENABLE is 0)',
+    waiting: 'SENDING - waiting for the aircraft',
 };
 
 function setReadFenceState(state) {
     fenceArmed = (state === 'on');
+    fenceStoredOff = (state === 'off' && !!fenceLive && !fenceNotSent);
+    refreshFenceButtons();
     if (!fenceLive || fenceNotSent) { return; }
     fenceLive.setStyle(fenceArmed
         ? {color: '#ff9800', dashArray: null, weight: 3}
@@ -4175,6 +4200,7 @@ class Bridge(QObject):
     fence_requested = Signal(list)
     fence_cleared = Signal()
     fence_erased = Signal()
+    fence_on_again = Signal()
     home_moved = Signal(float, float)
     plan_read_pressed = Signal(bool)
     terrain_upload_pressed = Signal()
@@ -4229,6 +4255,10 @@ class Bridge(QObject):
     @Slot()
     def fenceErased(self):
         self.fence_erased.emit()
+
+    @Slot()
+    def fenceOnAgain(self):
+        self.fence_on_again.emit()
 
     @Slot(bool)
     def planReadPressed(self, edited):
@@ -4313,6 +4343,7 @@ class MapView(QWebEngineView):
     fence_requested = Signal(list)
     fence_cleared = Signal()
     fence_erased = Signal()
+    fence_on_again = Signal()
     home_moved = Signal(float, float)
     plan_read_pressed = Signal(bool)
     terrain_upload_pressed = Signal()
@@ -4356,6 +4387,8 @@ class MapView(QWebEngineView):
             self.fence_cleared, Qt.ConnectionType.QueuedConnection)
         self._bridge.fence_erased.connect(
             self.fence_erased, Qt.ConnectionType.QueuedConnection)
+        self._bridge.fence_on_again.connect(
+            self.fence_on_again, Qt.ConnectionType.QueuedConnection)
         self._bridge.home_moved.connect(
             self.home_moved, Qt.ConnectionType.QueuedConnection)
         self._bridge.plan_read_pressed.connect(
@@ -4746,7 +4779,7 @@ class MapView(QWebEngineView):
         self._run_js("takeFenceOff();")
 
     def set_read_fence_state(self, state):
-        """on, off, ignored or unknown."""
+        """on, off, ignored, reported, waiting or unknown."""
         self._run_js("setReadFenceState(%s);" % json.dumps(state))
 
     def set_fence_failed(self, reason, wiped=False, unsure=False):

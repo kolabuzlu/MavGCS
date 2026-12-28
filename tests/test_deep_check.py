@@ -39,6 +39,11 @@ And from the flight on a bad link that followed it:
     of before stood there as if it were live.
 17. * The last answer to a mission lost: "no reply", of an aircraft that had
     the mission and flew it.
+
+And what the user asked for after trying V2.7.0 (2026-12-28):
+
+18. Done, with nothing drawn, switches the fence that Clear had switched off
+    on again - the one on the map, or none.
 """
 
 import http.client
@@ -880,6 +885,408 @@ for restart, words in ((True, "Try Start Mission again."),
              want + words in said and link._mission_state is None
              and (len(plane.items[0]) == 7) == (stop is None), said[-1:])
 mavlink_link.MISSION_STEP_TIMEOUT_S = step
+
+print("")
+print("18. Done on a fence that is stored and off")
+MavlinkLink.PLAN_READ_EVERY_S = 0.1
+MavlinkLink.FENCE_CONFIRM_S = 0.6
+MavlinkLink.LIMITS_EVERY_S = 0.4
+MavlinkLink.FENCE_ENFORCE_EVERY_S = 0.2
+ON_IT_IS = "Aircraft confirms geofence ON"
+NOT_ON = "The geofence was NOT switched on (%s). Press Done again."
+FINE = [(a + 0.000000043, b + 0.000000043) for a, b in BOX]
+WRITES = ("PARAM_SET", "MISSION_CLEAR_ALL", "MISSION_COUNT",
+          "MISSION_ITEM_INT", "MISSION_ITEM", "COMMAND_LONG", "SET_MODE")
+
+
+def told(plane):
+    """All it was sent that can change anything. Where home is, is asked
+    until it is known, and this plane never says."""
+    return [(m.param_id, m.param_value) if m.get_type() == "PARAM_SET"
+            else (m.command, m.param1) if m.get_type() == "COMMAND_LONG"
+            else m.get_type() for m in plane.sent(*WRITES)
+            if getattr(m, "command", 0) != M.MAV_CMD_GET_HOME_POSITION]
+
+
+ON = [("FENCE_TYPE", 4.0), ("FENCE_ACTION", 1.0), ("FENCE_ENABLE", 1.0)]
+
+
+def state():
+    """What is said on the map of the fence."""
+    return (shown("setReadFenceState") or "").split('"')[1:2]
+
+
+def states():
+    said_, out = [s for s in page if s.startswith("setReadFenceState")], []
+    for s in said_:
+        if s.split('"')[1] not in out[-1:]:
+            out.append(s.split('"')[1])
+    return out
+
+
+def cleared(plane, points=BOX):
+    """Drawn, sent, on, and Clear clicked once: stored, and off."""
+    link = connect(plane)
+    w.on_fence_requested(points)
+    spin(4.0, lambda: heard(ON_IT_IS))
+    w.on_fence_cleared()
+    spin(3.0, lambda: STAYED in said and state() == ["off"])
+    assert state() == ["off"] and not plane.enforced, (state(), said[-3:])
+    plane.heard.clear()
+    lines.clear()
+    page.clear()
+    return link
+
+
+def done():
+    """The click, as it comes from the page."""
+    w.map_view._bridge.fenceOnAgain()
+
+
+plane = Plane()
+link = cleared(plane, FINE)
+done()
+note("the same fence, on again", spin(4.0, lambda: ON_IT_IS in lines)
+     and plane.enforced == 4 and state() == ["on"], (lines, state()))
+note("  sent for it: what Done sends, and no points", told(plane) == ON,
+     told(plane))
+note("  the points are as they were", len(plane.items[1]) == 4)
+note("  waiting until the aircraft has said so", states() == ["waiting", "on"],
+     states())
+note("  and the mission is held against it again", w._fence_points == FINE)
+note("  not a word of OFF on the way", not heard("geofence OFF"), lines)
+w.on_fence_cleared()
+note("Clear, and Done once more", spin(3.0, lambda: state() == ["off"])
+     and (done() or spin(4.0, lambda: state() == ["on"]))
+     and plane.enforced == 4, state())
+plane.heard.clear()
+done()
+beats(plane, 0.5)
+note("Done with the fence on: nothing goes out", told(plane) == []
+     and state() == ["on"], told(plane))
+
+plane = Plane()
+cleared(plane)
+done()
+done()
+spin(4.0, lambda: state() == ["on"])
+beats(plane, 0.5)
+note("clicked twice: once", told(plane) == ON, told(plane))
+
+OTHERS = [(a + 1.0, b) for a, b in BOX]
+plane = Plane()
+cleared(plane)
+plane.items[1] = corners(OTHERS)
+done()
+note("another fence is aboard: not switched on, and said",
+     spin(4.0, lambda: heard("has another geofence")) and told(plane) == []
+     and not plane.enforced, (lines, told(plane)))
+note("  and that one is on the map, as off", state() == ["off"]
+     and "41.1" in (shown("showReadFence") or ""), shown("showReadFence"))
+done()
+note("  looked at, and Done again: on", spin(4.0, lambda: state() == ["on"])
+     and plane.enforced == 4 and told(plane) == ON, told(plane))
+plane = Plane()
+cleared(plane)
+plane.items[1] = []
+done()
+note("none is aboard any more: nothing sent, none on the map",
+     spin(4.0, lambda: heard("no fence points any more"))
+     and told(plane) == [] and shown("showReadFence") == "showReadFence([]);",
+     (lines, told(plane)))
+
+cleared(Plane())
+other = Plane()                         # connected to the next aircraft
+other.items[1] = corners(OTHERS)
+connect(other)
+spin(3.0, lambda: state() == ["off"])
+other.heard.clear()
+done()
+note("another aircraft, with a fence of its own: not switched on",
+     spin(4.0, lambda: heard("has another geofence")) and told(other) == []
+     and not other.enforced, (lines, told(other)))
+
+plane = Plane()
+cleared(plane)
+plane.lose_next["MISSION_REQUEST_LIST"] = 99
+done()
+note("no answer: not switched on, and said",
+     beats(plane, 5.0, lambda: NOT_ON % "no answer about its points" in lines)
+     and told(plane) == [] and state() == ["off"], (lines, state()))
+plane.lose_next.clear()
+done()
+note("  and Done again: on", spin(4.0, lambda: state() == ["on"]))
+plane = Plane()
+cleared(plane)
+plane.lose_next.update(MISSION_REQUEST_LIST=1, MISSION_REQUEST_INT=2)
+done()
+note("some of it lost: asked for again, and on",
+     beats(plane, 5.0, lambda: state() == ["on"]) and told(plane) == ON,
+     (state(), told(plane)))
+plane = Plane()
+cleared(plane)
+plane.items[1] = corners()[:3] + corners(OTHERS)[3:]
+plane.lose_next["MISSION_REQUEST_INT"] = 3
+done()
+note("one corner of the four is another: not switched on",
+     beats(plane, 5.0, lambda: heard("has another geofence"))
+     and told(plane) == [] and not plane.enforced, (lines, told(plane)))
+MANY = [(40.0 + i / 100.0, 29.0 + (i % 2) / 100.0) for i in range(11)]
+plane = Plane()
+cleared(plane, MANY)
+plane.lose_next["MISSION_REQUEST_INT"] = 5
+done()
+note("eleven corners, five of the asks lost: on",
+     beats(plane, 5.0, lambda: state() == ["on"]) and told(plane) == ON
+     and len(plane.items[1]) == 11, (state(), told(plane)))
+plane = Plane(FENCE_TYPE=5.0)           # an altitude fence beside it
+link = cleared(plane)
+link._fence_params.pop("FENCE_TYPE")    # and that was not heard
+page.clear()
+done()
+note("FENCE_TYPE not known: asked first, and the altitude fence stays in it",
+     beats(plane, 5.0, lambda: state() == ["on"]) and plane.enforced == 5
+     and told(plane) == [("FENCE_TYPE", 5.0)] + ON[1:]
+     and states() == ["waiting", "on"], (states(), told(plane)))
+
+plane = Plane()
+cleared(plane)
+plane.lose_writes["FENCE_ENABLE"] = 1
+done()
+note("the ON itself lost: said, and never shown as on",
+     beats(plane, 5.0, lambda: state() == ["off"])
+     and heard("did not confirm the fence setting") and not plane.enforced
+     and states() == ["waiting", "unknown", "off"], (states(), lines))
+done()
+note("  and Done again: on", spin(4.0, lambda: state() == ["on"])
+     and plane.enforced == 4, state())
+
+
+class Mute(Plane):
+    """What it says of FENCE_ENABLE is lost, that many times."""
+
+    mute = 0
+
+    def _tell(self, name):
+        if name == "FENCE_ENABLE" and self.mute:
+            self.mute -= 1
+            return
+        super()._tell(name)
+
+
+def on_unheard(plane, times):
+    link = cleared(plane)
+    write = plane._obey
+
+    def obey(msg):
+        if msg.get_type() == "PARAM_SET" and msg.param_id == "FENCE_ENABLE":
+            plane.mute = times
+        write(msg)
+    plane._obey = obey
+    return link
+
+
+plane = Mute()
+on_unheard(plane, 1)
+done()
+note("it is on, and only its answer lost: asked, and shown as on",
+     beats(plane, 5.0, lambda: state() == ["on"]) and plane.enforced == 4
+     and states() == ["waiting", "unknown", "on"] and told(plane) == ON,
+     (states(), told(plane)))
+plane = Mute()
+on_unheard(plane, 99)
+done()
+beats(plane, 4.0)
+note("never answered: neither on nor off is said of it",
+     states() == ["waiting", "unknown"]
+     and not heard("confirms geofence"), (states(), lines))
+w.on_fence_cleared()
+plane.mute = 0
+plane._tell("FENCE_ENABLE")
+note("  Clear: off, when it is heard", spin(3.0, lambda: state() == ["off"])
+     and not plane.enforced and STAYED in lines, (state(), lines))
+plane = Mute()
+on_unheard(plane, 9)
+done()
+note("  nine answers lost, one after the other: asked on, and on",
+     beats(plane, 8.0, lambda: state() == ["on"])
+     and states() == ["waiting", "unknown", "on"], (states(), plane.mute))
+plane = Mute()
+on_unheard(plane, 99)
+done()
+beats(plane, 3.0, lambda: state() == ["unknown"])
+lines.clear()
+plane.lose_writes["FENCE_ENABLE"] = 1
+w.on_fence_cleared()
+beats(plane, 4.0, lambda: heard("did not confirm the fence setting"))
+plane.mute = 0
+note("  and Clear lost after that: asked on, and on, as it still is",
+     beats(plane, 4.0, lambda: state() == ["on"]) and plane.enforced == 4
+     and "off" not in states(), (states(), lines))
+
+plane = Plane()
+link = cleared(plane)
+plane.lose_writes["FENCE_ENABLE"] = 1
+done()
+spin(3.0, lambda: ("FENCE_ENABLE", 1.0) in told(plane)
+     or plane.lose_writes["FENCE_ENABLE"] == 0)
+plane._tell("FENCE_ENABLE")             # a 0 of before, late
+note("an old OFF heard after the ON was sent: still waited for",
+     not beats(plane, 0.4, lambda: state() != ["waiting"]), states())
+note("  and still said that it was not answered",
+     beats(plane, 4.0, lambda: state() == ["off"])
+     and heard("did not confirm the fence setting"), (state(), lines))
+
+plane = Plane()
+cleared(plane)
+plane.lose_next["MISSION_REQUEST_LIST"] = 99
+done()
+spin(1.0, lambda: state() == ["waiting"])
+w.on_fence_cleared()
+plane.lose_next.clear()
+beats(plane, 1.0)
+note("Clear while it is being looked at: it stays off",
+     not plane.enforced and told(plane) == [("FENCE_ENABLE", 0.0)]
+     and state() == ["off"] and not heard("NOT switched on"),
+     (told(plane), state(), lines))
+plane = Plane()
+link = cleared(plane)
+plane.lose_next["MISSION_REQUEST_LIST"] = 99
+done()
+spin(1.0, lambda: state() == ["waiting"])
+link.upload_and_start_mission(ROUTE, 100.0)
+plane.lose_next.clear()
+note("Start Mission meanwhile: said that the fence is not on",
+     spin(2.0, lambda: heard("something else was sent meanwhile"))
+     and state() == ["off"]
+     and beats(plane, 4.0, lambda: heard("Mission uploaded"))
+     and not plane.enforced, (state(), lines))
+
+plane = Plane()
+cleared(plane)
+plane.lose_next["MISSION_REQUEST_LIST"] = 99
+done()
+spin(1.0, lambda: state() == ["waiting"])
+w.on_fence_requested(OTHERS)
+note("a new one drawn and sent meanwhile: that one, and nothing of the old",
+     spin(4.0, lambda: heard(ON_IT_IS)) and not heard("NOT switched on")
+     and plane.enforced == 4 and w._fence_points == OTHERS
+     and w._fence_again is None, lines)
+plane = Plane()
+link = cleared(plane)
+link._ask_after_fence_again(time.time())
+note("Clear just as the time for an answer runs out: the ON is not wanted",
+     link._fence_asked_until is None
+     and link._fence_params.get("FENCE_ENABLE") == 0.0)
+
+plane = Plane(FENCE_ENABLE=1.0)
+plane.items[1] = corners()
+MavlinkLink.FENCE_WORD_AFTER_S, after = 0.0, MavlinkLink.FENCE_WORD_AFTER_S
+link = connect(plane)
+link.read_plan()
+spin(4.0, lambda: heard("Read from the aircraft"))
+plane.enforced = 0                      # by a switch, FENCE_ENABLE left at 1
+plane.status(3)
+spin(3.0, lambda: state() == ["off"])
+plane.heard.clear()
+page.clear()
+done()
+note("off by a switch, with FENCE_ENABLE at 1: on by the command for it",
+     beats(plane, 5.0, lambda: state() == ["on"]) and plane.enforced == 4
+     and "off" not in states()
+     and told(plane) == ON + [(M.MAV_CMD_DO_FENCE_ENABLE, 1.0)],
+     (states(), told(plane)))
+
+
+def by_switch(**params):
+    """Read, and shown as off: FENCE_ENABLE is 1, a switch has it off."""
+    plane = Plane(FENCE_ENABLE=1.0, **params)
+    plane.items[1] = corners()
+    link = connect(plane)
+    link.read_plan()
+    spin(4.0, lambda: heard("Read from the aircraft"))
+    plane.enforced = 0
+    plane.status(3)
+    spin(3.0, lambda: state() == ["off"])
+    assert state() == ["off"], state()
+    plane.heard.clear()
+    lines.clear()
+    page.clear()
+    return plane, link
+
+
+def other_off(plane):
+    """Another ground station switches it off."""
+    plane.params["FENCE_ENABLE"], plane.enforced = 0.0, 0
+    plane._tell("FENCE_ENABLE")
+
+
+every, MavlinkLink.FENCE_ENFORCE_EVERY_S = (
+    MavlinkLink.FENCE_ENFORCE_EVERY_S, 0.4)
+STATUS = (lambda: plane.status(1),)
+plane, link = by_switch()
+plane.lose_next["COMMAND_LONG"] = 2
+done()
+spin(3.0, lambda: ("FENCE_ENABLE", 1.0) in told(plane)
+     and not link.fence_on_awaited())
+other_off(plane)
+note("  switched off by another before that command got there: off, at once",
+     spin(1.0, lambda: state() == ["off"]) and "on" not in states()
+     and heard("confirms geofence OFF"), (states(), lines))
+plane, link = by_switch()
+plane.lose_next["COMMAND_LONG"] = 99
+done()
+note("  the command never gets there: said, and off as the aircraft says",
+     beats(plane, 6.0, lambda: state() == ["off"], more=STATUS)
+     and states() == ["waiting", "unknown", "off"]
+     and heard("did not confirm the polygon fence"), (states(), lines))
+plane.lose_next.clear()
+done()
+note("  and Done again: on", beats(plane, 5.0, lambda: state() == ["on"])
+     and plane.enforced == 4, states())
+plane, link = by_switch()
+say, obey, deaf = plane.say, plane._obey, []
+
+
+def obeys_unheard(message):
+    if message.get_type() == "PARAM_SET":
+        deaf.append(1)
+    obey(message)
+
+
+plane.say = lambda message: None if deaf else say(message)
+plane._obey = obeys_unheard
+done()
+spin(6.0, lambda: heard("did not confirm the polygon fence"))
+quiet = states()
+plane.say, plane._obey = say, obey
+link.read_plan()
+note("  on, and nothing heard of it: not known, and Read ends that",
+     quiet == ["waiting", "unknown"] and plane.enforced == 4
+     and beats(plane, 6.0, lambda: state() == ["on"], more=STATUS)
+     and w._fence_points, (states(), lines))
+plane, link = by_switch()
+link._fence_params.pop("FENCE_TYPE")
+done()
+note("  FENCE_TYPE not known then: not on before the aircraft says so",
+     beats(plane, 5.0, lambda: state() == ["on"]) and plane.enforced == 4
+     and states() == ["waiting", "on"]
+     and (M.MAV_CMD_DO_FENCE_ENABLE, 1.0) in told(plane),
+     (states(), told(plane)))
+MavlinkLink.FENCE_ENFORCE_EVERY_S = every
+MavlinkLink.FENCE_WORD_AFTER_S = after
+
+plane = Plane()
+cleared(plane)
+plane.lose_next["MISSION_REQUEST_LIST"] = 99
+done()
+spin(1.0, lambda: state() == ["waiting"])
+w.on_disconnect_requested()
+note("disconnected meanwhile: it is not known, and nothing is waited for",
+     state() == ["unknown"] and w._fence_again is None, state())
+connect(plane)
+note("  connected again: off, as it is", spin(3.0, lambda: state() == ["off"]),
+     state())
 
 w.on_disconnect_requested()
 print("")

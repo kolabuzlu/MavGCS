@@ -686,6 +686,61 @@ note("nor is there a doubt left after Clear",
      js("fenceLive.tip"))
 
 print("")
+print("16. Done: a fence drawn, or the one stored on the aircraft")
+js("var doneIs = document.getElementById('fence-done'); sentFences = [];"
+   " bridge.fenceRequested = function (p) { sentFences.push(p); };"
+   " bridge.fenceOnAgain = function () { sentFences.push('on again'); };"
+   " setFenceDrawing = function (on) { fenceDrawing = on;"
+   "   refreshFenceButtons(); };")
+for name in ("refreshFenceButtons", "fenceCanGoOnAgain", "finishFence",
+             "takeFenceOff", "setFenceAccepted", "setFenceFailed",
+             "showReadFence", "setReadFenceState"):
+    engine.evaluate(function_source(name) or "")
+
+
+def done_after(steps):
+    """Whether Done can be pressed, and what it sends if it is."""
+    js("fenceLive = null; fenceShape = null; fencePoints = [];"
+       " fenceNotSent = fenceInDoubt = fenceStoredOff = false;"
+       " sentFences = []; " + steps + " refreshFenceButtons();", optional=True)
+    can = not js("doneIs.disabled")
+    js("finishFence();")
+    return can, js("sentFences")
+
+
+ABOARD = "showReadFence([['in', %s, 0]]); setReadFenceState('%%s');" % BOX
+AGAIN, NOTHING = (True, ["on again"]), (False, [])
+for what, steps, want in (
+        ("nothing on the map", "", NOTHING),
+        ("stored and off", ABOARD % "off", AGAIN),
+        ("off, and the box ticked with no corner yet",
+         ABOARD % "off" + " setFenceDrawing(true);", AGAIN),
+        ("on", ABOARD % "on", NOTHING),
+        ("asked for and not confirmed", ABOARD % "waiting", NOTHING),
+        ("not known", ABOARD % "unknown", NOTHING),
+        ("not in force by FENCE_TYPE", ABOARD % "ignored", NOTHING),
+        ("one on beside FENCE_ENABLE", ABOARD % "reported", NOTHING),
+        ("off, then on", ABOARD % "off" + " setReadFenceState('on');",
+         NOTHING),
+        ("off, then its points deleted", ABOARD % "off" + " takeFenceOff();",
+         NOTHING),
+        ("none aboard", "showReadFence([]); setReadFenceState('off');",
+         NOTHING),
+        ("off, and two corners of a new one",
+         ABOARD % "off" + " fencePoints = [[1, 1], [2, 2]];", NOTHING),
+        ("off, and a new one that failed",
+         ABOARD % "off" + " setFenceFailed('no reply', true);", NOTHING),
+        ("off, and a new one accepted",
+         ABOARD % "off" + " setFenceAccepted(%s);" % BOX, NOTHING)):
+    got = done_after(steps)
+    note("%s: %s" % (what, "on again" if want[0] else "grey"), got == want,
+         got)
+got = done_after(ABOARD % "off" + " fencePoints = [[1, 1], [2, 2], [3, 1]];")
+note("off, and a new one drawn: the new one is sent",
+     got == (True, ["[[1,1],[2,2],[3,1]]"]), got)
+js("fencePoints = [];")
+
+print("")
 if fails:
     print("%d FAILED:" % len(fails))
     for f in fails:

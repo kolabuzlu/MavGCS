@@ -348,7 +348,7 @@ def window_for(it):
     """The window's own fence handlers, on this link."""
     w = type("Window", (), {})()
     w._pending_fence, w._fence_points = [], []
-    w._read_fence, w._fence_clicked = None, False
+    w._read_fence, w._fence_clicked, w._fence_again = None, False, None
     w.link, w.told = it.link, []
     w.on_command_feedback = w.told.append
     w._recheck_fence_containment = lambda: None

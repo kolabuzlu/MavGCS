@@ -85,13 +85,14 @@ var document = {getElementById: function (id) {
 }};
 var map = {removeLayer: function () {}};
 var waypointMode = false, fenceDrawing = false, terrainDrawing = false;
-var fencePoints = [], terrainPoints = [], terrainMarkers = [];
+var fencePoints = [], fenceStoredOff = false, fenceLive = null, terrainPoints = [], terrainMarkers = [];
 var terrainShape = null;
 """
 
 engine = QJSEngine()
 NAMES = ("setWaypointMode", "stopQueueingWaypoints", "setFenceDrawing",
-         "refreshFenceButtons", "clearTerrainArea", "alignTerrainPanel",
+         "refreshFenceButtons", "fenceCanGoOnAgain", "clearTerrainArea",
+         "alignTerrainPanel",
          "setTerrainUploadState")
 # A page without one of these (an older one) still runs what it has, so
 # the checks below fail on what it does rather than on what it lacks.

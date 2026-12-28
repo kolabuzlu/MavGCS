@@ -333,11 +333,15 @@ class _FenceDrop:
 class PlanRead:
     """The mission and the fence on the aircraft, while they are read.
 
-    See MavlinkLink.read_plan.
+    See MavlinkLink.read_plan. Or the fence alone: MavlinkLink.check_fence.
     """
 
-    def __init__(self):
-        self.step = "mission"           # then "fence", then "state"
+    def __init__(self, fence=None):
+        self.only_fence = fence is not None
+        self.expected = fence           # the one it is thought to be
+        self.some = {}                  # its items, in any order
+        # "mission", then "fence", then "state"
+        self.step = "fence" if self.only_fence else "mission"
         self.count = None               # items in this step's list, once told
         self.first = 0                  # the first of them wanted
         self.got = []                   # those that have come
@@ -533,6 +537,10 @@ class MavlinkLink(QThread):
     fence_failed = Signal(str)
     # What the aircraft has aboard, read whole: a PlanRead.
     plan_read = Signal(object)
+    # The fence aboard, as check_fence read it, or None and why not.
+    fence_checked = Signal(object, str)
+    # The fence was to go on again, and the aircraft has not said that it is.
+    fence_on_unanswered = Signal()
     # (accepted, the vehicle's own word for why) - so the map can put
     # a refused home marker back where it was.
     set_home_result = Signal(bool, str)
@@ -872,6 +880,11 @@ class MavlinkLink(QThread):
         # that word before saying that the fence is off. See _tell_fence_off.
         self._fence_on_unheard = False
         self._fence_off_tell_at = None
+        # Our last word on the fence was fence_on_again, still unanswered.
+        self._fence_again = False
+        # And that was told, and the aircraft has not spoken of it since.
+        self.fence_on_unsure = False
+        self._fence_forgotten = False
         # The points of a fence being cleared, until they are gone.
         self._fence_drop = None
         # A Read in progress, and one that is whole and not on the map yet.
@@ -1320,6 +1333,12 @@ class MavlinkLink(QThread):
                 self.command_feedback.emit(
                     "The aircraft did not confirm the fence setting - "
                     "do not rely on the fence. Check FENCE_ENABLE.")
+                if self._fence_again:
+                    self._ask_after_fence_again(now)
+                elif (self._fence_forgotten
+                        and "FENCE_ENABLE" not in self._fence_params):
+                    # Clear after that, and no answer to it either.
+                    self._ask_fence_enable(now)
             tell_at = self._fence_off_tell_at   # read once: see MISSION_ACK
             if tell_at is not None and now >= tell_at:
                 self._tell_fence_off()
@@ -1921,7 +1940,13 @@ class MavlinkLink(QThread):
                         # the same fence.
                         self.fence_word_update.emit()
                     if name == "FENCE_ENABLE":
-                        self._fence_confirm_deadline = None
+                        # Under the lock, or fence_on_again comes between.
+                        with self._send_lock:
+                            if int(msg.param_value) or not self._fence_again:
+                                # A 0 can be from before fence_on_again: the
+                                # answer to that is still to come.
+                                self._fence_confirm_deadline = None
+                                self._fence_again = False
                         if int(msg.param_value):
                             self._fence_on_unheard = False
                             self._fence_off_tell_at = None
@@ -2718,7 +2743,8 @@ class MavlinkLink(QThread):
             self.command_feedback.emit(
                 "The link broke before the fence points were removed - hold "
                 "Clear again when it is back.")
-        if link is self._active_link and self._stop_plan_read():
+        if (link is self._active_link
+                and self._stop_plan_read("the link broke")):
             self.command_feedback.emit(
                 "The link broke during the read - nothing was changed on the "
                 "map. Press Read again when it is back.")
@@ -3842,13 +3868,40 @@ class MavlinkLink(QThread):
             "Reading the mission and the geofence from the aircraft...")
         return True
 
-    def _stop_plan_read(self):
+    def check_fence(self, expected):
+        """Read the fence that is aboard, alone, which should be this one, as
+        _fence_zones gives them. True if started.
+
+        fence_checked says what it is. Asks and never tells, as read_plan,
+        but for all of it at once: on a poor link that is a few seconds, and
+        was half a minute. And once is enough, if it is the one expected.
+        """
+        if self.master is None:
+            self.command_feedback.emit("Not connected - can't change the fence")
+            return False
+        if not self._mission_type_supported():
+            self.command_feedback.emit(
+                "This link is MAVLink 1, which cannot carry a fence.")
+            return False
+        with self._send_lock:
+            if self._plan_read is not None:
+                self.command_feedback.emit("Already reading from the aircraft")
+                return False
+            self._plan_result = None
+            self._plan_read = PlanRead(fence=expected)
+        self.command_feedback.emit("Checking the geofence on the aircraft...")
+        return True
+
+    def _stop_plan_read(self, why="something else was sent meanwhile"):
         """What is aboard is about to be something else. True if it was
         being read."""
         with self._send_lock:
             was, self._plan_read = self._plan_read, None
             self._plan_result = None
-            return was is not None
+        if was is not None and was.only_fence:
+            self.fence_checked.emit(None, why)
+            return False
+        return was is not None
 
     def take_plan(self, read):
         """Before a read is put on the map: True if it is still what is
@@ -3900,6 +3953,12 @@ class MavlinkLink(QThread):
                 if read.count is None or (read.left is not None
                                           and not read.counted):
                     mav.mission_request_list_send(*to, **kind)
+                elif read.only_fence and read.left is None:
+                    read.asked = [i for i in range(read.count)
+                                  if i not in read.some
+                                  ][:self.PLAN_CHECK_AT_ONCE]
+                    for index in read.asked:
+                        mav.mission_request_int_send(*to, index, **kind)
                 elif read.left is not None:
                     read.asked = sorted(read.left)[:self.PLAN_CHECK_AT_ONCE]
                     for index in read.asked:
@@ -3957,6 +4016,20 @@ class MavlinkLink(QThread):
             read.tries = 1              # the rest of them are on their way
             if read.left.isdisjoint(read.asked):
                 read.next = 0.0
+        elif read.only_fence:
+            if not 0 <= msg.seq < read.count or msg.seq in read.some:
+                return
+            read.some[msg.seq] = self._plan_item(msg)
+            read.tries = 1              # as above
+            if all(i in read.some for i in read.asked):
+                read.next = 0.0
+            if len(read.some) == read.count:
+                read.got = [read.some[i] for i in range(read.count)]
+                read.left, read.counted, read.tries = set(), False, 0
+                if not self.same_fence(self._fence_zones(read.got),
+                                       read.expected):
+                    # Another one, or the halves of two. Looked at again.
+                    read.left = set(range(read.count))
         elif msg.seq != read.first + len(read.got):
             return
         else:
@@ -3979,7 +4052,7 @@ class MavlinkLink(QThread):
             return
         if now - read.told_at >= 1.0:
             read.told_at = now
-            total = len(read.got)
+            total = len(read.got) or len(read.some)
             self.command_feedback.emit("%s the %s: %d of %d" % (
                 "Reading" if read.left is None else "Checking",
                 "mission" if read.step == "mission" else "geofence",
@@ -3993,6 +4066,9 @@ class MavlinkLink(QThread):
             if self._plan_read is not read:
                 return
             self._plan_read = None
+        if read.only_fence:
+            self.fence_checked.emit(None, "somebody is changing it")
+            return
         self.command_feedback.emit(
             "The %s on the aircraft was changed by somebody during the read "
             "- nothing was changed on the map. Press Read again."
@@ -4023,7 +4099,7 @@ class MavlinkLink(QThread):
             step = "fence" if self._mission_type_supported() else None
         elif read.step == "fence":
             read.fence = None if items is None else self._fence_zones(items)
-            step = "state" if items else None
+            step = "state" if items and not read.only_fence else None
         else:
             step = None
         if step is not None:
@@ -4035,8 +4111,14 @@ class MavlinkLink(QThread):
             if self._plan_read is not read:
                 return
             self._plan_read = None
-            self._plan_result = read
-        self.plan_read.emit(read)
+            if not read.only_fence:
+                self._plan_result = read
+        if not read.only_fence:
+            self.plan_read.emit(read)
+        else:
+            self.fence_checked.emit(
+                read.fence, "no answer about its points"
+                if read.fence is None else "")
 
     def _places_in(self, pending):
         """How many waypoints a mission going out has: without the home
@@ -4102,6 +4184,17 @@ class MavlinkLink(QThread):
             elif command == m.MAV_CMD_NAV_FENCE_RETURN_POINT:
                 zones.append(("return", [place], 0.0))
         return zones
+
+    @staticmethod
+    def same_fence(one, other):
+        """The same shapes, corner by corner. The aircraft keeps a corner to
+        the centimetre, and what is drawn on the map is finer than that."""
+        return len(one) == len(other) and all(
+            a[0] == b[0] and len(a[1]) == len(b[1])
+            and abs(a[2] - b[2]) < 0.01
+            and all(abs(p[0] - q[0]) < 2.5e-7 and abs(p[1] - q[1]) < 2.5e-7
+                    for p, q in zip(a[1], b[1]))
+            for a, b in zip(one, other))
 
     def _end_fence_drop(self, drop):
         """True if it was still this one."""
@@ -4247,6 +4340,15 @@ class MavlinkLink(QThread):
             return
         word = bool(msg.onboard_control_sensors_enabled & bit)
         seen, self._fence_word_seen = self._fence_word_seen, word
+        if (self.fence_on_unsure and word is seen
+                and not self._fence_enforce_tries
+                and self._fence_off_tell_at is None
+                and self._fence_params.get("FENCE_ENABLE") is not None):
+            # Said since hear_fence_afresh, so told, be it the same as ever.
+            self.fence_on_unsure = False
+            self._fence_word = word
+            self.fence_word_update.emit()
+            return
         if word is not seen or word is self._fence_word:
             return
         before = self.fence_state()
@@ -4287,7 +4389,47 @@ class MavlinkLink(QThread):
         return (self._fence_word is False
                 and bool(self._fence_params.get("FENCE_ACTION")))
 
-    def set_fence_enabled(self, on: bool):
+    def fence_on_again(self):
+        """Switch on the fence that is aboard, as it is: no points are sent.
+
+        What goes out is what goes out for one just uploaded. Unanswered, it
+        is asked whether the fence is on, and fence_on_unanswered says so.
+        """
+        self.set_fence_enabled(True, again=True)
+
+    def fence_on_awaited(self):
+        """fence_on_again is not answered yet: an OFF can be from before."""
+        return self._fence_again
+
+    def hear_fence_afresh(self):
+        """That was not answered. What the aircraft says of its fence from
+        now on is told by fence_word_update, and fence_on_unsure over."""
+        with self._send_lock:
+            self._forget_fence_word()
+            self.fence_on_unsure = True
+
+    def _ask_after_fence_again(self, now):
+        """No answer to fence_on_again: on the link's thread, once."""
+        # Under the lock, as switching it off is: not wanted any more, the
+        # answer must not be taken for one to an ON.
+        with self._send_lock:
+            if not self._fence_again:
+                return
+            self._fence_again = False
+            # Not known any more.
+            self._fence_params.pop("FENCE_ENABLE", None)
+            self._fence_forgotten = True
+            self._ask_fence_enable(now)
+            # What comes now is the answer to that ON.
+            self._fence_asked_until = now + self.FENCE_ANSWER_S
+        self.fence_on_unanswered.emit()
+
+    def _ask_fence_enable(self, now):
+        """_ask_limits_again asks for what is not known: for a minute here,
+        as the map says until then that nobody knows."""
+        self._limits_tries, self._limits_next = 4 * self.LIMITS_TRIES, now
+
+    def set_fence_enabled(self, on: bool, again=False):
         """Turn the fence on or off, and make sure it is a fence.
 
         Enabling does three things, because FENCE_ENABLE alone is not
@@ -4300,6 +4442,14 @@ class MavlinkLink(QThread):
         if self.master is None:
             self.command_feedback.emit("Not connected - can't change the fence")
             return
+        with self._send_lock:
+            self.fence_on_unsure = False
+            self._fence_again = bool(on and again)
+            if (self._fence_again and self._fence_said_off()
+                    and self._fence_params.get("FENCE_ENABLE")):
+                # On by its setting and switched off beside it, as below. Seen
+                # here: asked for anew, the settings are not known for a while.
+                self._fence_enforce_needed = True
         if not on:
             # An enable still waiting for FENCE_TYPE would otherwise switch
             # it back on when the answer came.
@@ -4440,6 +4590,7 @@ class MavlinkLink(QThread):
         self.command_feedback.emit(
             "The aircraft did not confirm the polygon fence - do not rely "
             "on it.")
+        self.fence_on_unanswered.emit()
 
     def _set_param(self, name: bytes, value: float):
         """One PARAM_SET. Caller holds the send lock."""

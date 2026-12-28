@@ -5139,6 +5139,10 @@ class MainWindow(QMainWindow):
         self._pending_fence = []
         # A click on Clear that the aircraft has yet to answer.
         self._fence_clicked = False
+        # Done, with nothing drawn: the stored fence on again. "asked" while
+        # it is read whether it is the one on the map, "sent" until the
+        # aircraft says that it is on, "unsure" if it did not. Else None.
+        self._fence_again = None
         # The fence the aircraft is actually holding, kept so the mission
         # can be checked against it.
         self._fence_points = []
@@ -5428,6 +5432,7 @@ class MainWindow(QMainWindow):
         self.map_view.home_moved.connect(self.on_home_moved)
         self.map_view.fence_cleared.connect(self.on_fence_cleared)
         self.map_view.fence_erased.connect(self.on_fence_erased)
+        self.map_view.fence_on_again.connect(self.on_fence_on_again)
         self.map_view.plan_read_pressed.connect(self.on_read_pressed)
         self.map_view.terrain_upload_pressed.connect(
             self.on_terrain_upload_pressed)
@@ -7007,9 +7012,66 @@ class MainWindow(QMainWindow):
         # Only if it was started. Refused - another upload still going -
         # these corners are not on their way, and held here they were drawn
         # as the armed fence when the other one was accepted.
+        again, self._fence_again = self._fence_again, None
         if link.upload_fence(points):
             self._pending_fence = list(points)
             self._fence_clicked = False
+        else:
+            self._fence_again = again
+
+    def on_fence_on_again(self):
+        """Done, with nothing drawn: the fence on the map, stored on the
+        aircraft and off, is to go on again (the user's wish, 2026-12-28).
+
+        The map has it from before. Meanwhile it can have been changed from
+        another ground station, or this can be another aircraft, and what was
+        switched on then was a fence nobody had looked at. So it is read
+        first, and goes on only if it is the one on the map.
+        """
+        link = self._require_link()
+        if not link or not self._read_fence or self._fence_again in (
+                "asked", "sent"):
+            return
+        if (link.read_fence_state() == "off"
+                and link.check_fence(self._read_fence)):
+            self._fence_again = "asked"
+        self._show_read_fence_state()
+
+    def on_fence_checked(self, fence, why):
+        """The fence aboard, read for on_fence_on_again."""
+        if self._fence_again != "asked" or not self.link:
+            return                  # cleared, or on already, meanwhile
+        self._fence_again = None
+        if fence is None:
+            self.on_command_feedback(
+                "The geofence was NOT switched on (%s). Press Done again."
+                % why)
+        elif self.link.same_fence(fence, self._read_fence):
+            self._fence_again = "sent"
+            self.link.fence_on_again()
+        else:
+            self._read_fence = fence
+            self.map_view.show_read_fence(fence)
+            self.on_command_feedback(
+                "The aircraft has another geofence than the map showed. It is "
+                "on the map now, and NOT switched on - press Done for that."
+                if fence else
+                "The aircraft has no fence points any more - there is nothing "
+                "to switch on. Draw the geofence again.")
+        self._show_read_fence_state()
+
+    def on_fence_on_unanswered(self):
+        """Whether it is on, nobody knows: it is being asked."""
+        if self._fence_again == "sent" and self.link:
+            self._fence_again = "unsure"
+            self.link.hear_fence_afresh()
+            self._show_read_fence_state()
+
+    def _drop_fence_again(self):
+        """This link is closed: no answer comes any more."""
+        if self._fence_again:
+            self._fence_again = None
+            self._show_read_fence_state(known=False)
 
     def on_fence_cleared(self):
         """Clear, clicked: the aircraft is to switch its fence off. The
@@ -7046,6 +7108,7 @@ class MainWindow(QMainWindow):
 
     def _fence_off_the_map(self):
         """Nothing is held as a fence any more. The link, or None."""
+        self._fence_again = None
         self._pending_fence = []
         self._fence_points = []
         self._read_fence = None
@@ -7097,6 +7160,13 @@ class MainWindow(QMainWindow):
         asked for - which is why the map draws it differently until the
         aircraft agrees.
         """
+        if not enabled and (self._fence_again == "asked" or (
+                self._fence_again == "sent" and self.link
+                and self.link.fence_on_awaited())):
+            # From before Done. The answer to that comes yet, or
+            # on_fence_on_unanswered.
+            return
+        self._fence_again = None
         said = "Aircraft confirms geofence %s" % ("ON" if enabled else "OFF")
         if not enabled:
             clicked, self._fence_clicked = self._fence_clicked, False
@@ -7117,6 +7187,9 @@ class MainWindow(QMainWindow):
     def on_fence_word(self):
         """In force or not all the same, FENCE_ENABLE as it was. Only a fence
         that was read is shown with that."""
+        if (self._fence_again == "unsure" and self.link
+                and not self.link.fence_on_unsure):
+            self._fence_again = None        # it has said now
         if self._read_fence is not None:
             self._show_read_fence_state()
 
@@ -7187,6 +7260,9 @@ class MainWindow(QMainWindow):
             self._pending_fence = []
             self._read_fence = read.fence
             self.map_view.show_read_fence(read.fence)
+            if (self._fence_again == "unsure"
+                    and "FENCE_ENABLE" in read.params):
+                self._fence_again = None    # it has said now
             self._show_read_fence_state("FENCE_ENABLE" in read.params)
         self._recheck_waypoint_terrain()
         self._recheck_fence_containment()
@@ -7220,6 +7296,9 @@ class MainWindow(QMainWindow):
         """On, off or ignored - and the mission is held against it only
         while it is one plain area, and on or likely so."""
         state = self.link.read_fence_state() if known and self.link else None
+        if self._fence_again:
+            # Neither: it is on its way, or was not answered.
+            state = "unknown" if self._fence_again == "unsure" else "waiting"
         self.map_view.set_read_fence_state(state or "unknown")
         zones = [z for z in self._read_fence if z[0] != "return"]
         plain = (state in ("on", "reported")
@@ -8151,6 +8230,8 @@ class MainWindow(QMainWindow):
         self.link.terrain_follow_update.connect(
             self.map_view.set_terrain_follow)
         self.link.fence_failed.connect(self.on_fence_failed)
+        self.link.fence_checked.connect(self.on_fence_checked)
+        self.link.fence_on_unanswered.connect(self.on_fence_on_unanswered)
         self.link.plan_read.connect(self.on_plan_read)
         self.link.set_home_result.connect(self.on_set_home_result)
         self.link.param_progress.connect(self.on_param_progress)
@@ -8205,6 +8286,7 @@ class MainWindow(QMainWindow):
         old_link = getattr(self, "link", None)
         if old_link is not None:
             old_link.stop()
+            self._drop_fence_again()
         # Connect again until this one is up: Add Link means "to the
         # aircraft already connected", and there is none yet.
         self.connection_panel.set_connected(False)
@@ -8230,6 +8312,7 @@ class MainWindow(QMainWindow):
                 # connecting again, and the aircraft had none.
                 self.on_fence_failed("disconnected")
             self.link = None
+            self._drop_fence_again()
         self.connection_panel.set_connected(False)
         self._clear_link_line()
         self._set_link_status(False, "Disconnected by the user")

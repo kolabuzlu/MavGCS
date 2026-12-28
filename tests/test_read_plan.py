@@ -95,7 +95,7 @@ class Window(app_main.MainWindow):
             _start_before=None, _mission_link=None, _mission_default_alt=None,
             _last_alt=100.0, _pending_fence=[], _fence_points=[],
             _read_fence=None, _read_over=[], _mission_unconfirmed=False,
-            _fence_clicked=False,
+            _fence_clicked=False, _fence_again=None,
             _read_ids=itertools.count(1000001),
             _last_fence_warning=([], []), _home_alt_amsl=1116.0)
         d["wp_terrain_worker"] = type("W", (), {
