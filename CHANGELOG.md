@@ -1,5 +1,7 @@
 # MavGCS Changelog
 
+## V2.7.1 - Bug fixes and improvements.
+
 ## V2.7.0 - Read button added.
 Bug fixes and improvements.
 
