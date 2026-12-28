@@ -82,3 +82,4 @@ one first tagged.
 | V2.6.1 | `5df81b7d16` | 2026-12-28 | 16 faults found by flying V2.6.0 as a ground crew, 14 things the pilot is now told, and seven corrections from the last check. Both platforms |
 | V2.7.0 | `d3ae7e4bbd` | 2026-12-28 | Read button: mission and geofence from the aircraft onto the map. Geofence Clear is a click (off, points stay) or a hold (points deleted), Start Mission, Update and Clear send no mode while disarmed, and 28 faults found by three checks. Both platforms |
 | V2.7.1 | `eead670e76` | 2026-12-28 | Geofence Done, with nothing new drawn, switches the stored fence on again after a click on Clear: the one aboard is read first, and goes on only if it is the one on the map. Both platforms |
+| V2.7.2 | `0fc922464e` | 2026-12-29 | A drawn geofence that a transmitter switch or another ground station switches off is shown as off, not as being sent, and Done switches it on again. Both platforms |
