@@ -44,6 +44,8 @@ And what the user asked for after trying V2.7.0 (2026-12-28):
 
 18. Done, with nothing drawn, switches the fence that Clear had switched off
     on again - the one on the map, or none.
+19. A drawn fence that something else switches off is shown as off, not as
+    "SENDING" - and Done is there for it as well.
 """
 
 import http.client
@@ -1287,6 +1289,64 @@ note("disconnected meanwhile: it is not known, and nothing is waited for",
 connect(plane)
 note("  connected again: off, as it is", spin(3.0, lambda: state() == ["off"]),
      state())
+
+print("")
+print("19. A drawn fence that is on, switched off from elsewhere")
+MavlinkLink.FENCE_WORD_AFTER_S = 0.0
+
+
+def drawn():
+    plane = Plane()
+    connect(plane)
+    w.on_fence_requested(BOX)
+    spin(4.0, lambda: heard(ON_IT_IS))
+    beats(plane, 0.5, more=(lambda: plane.status(1),))
+    plane.heard.clear()
+    lines.clear()
+    page.clear()
+    return plane
+
+
+STATUS = (lambda: plane.status(1),)
+plane = drawn()
+plane.enforced = 0
+note("by a switch, FENCE_ENABLE left at 1: off on the map, nothing sent",
+     beats(plane, 3.0, lambda: state() == ["off"], more=STATUS)
+     and told(plane) == [], (state(), page[-2:], told(plane)))
+done()
+note("  Done: that one on again",
+     beats(plane, 5.0, lambda: state() == ["on"], more=STATUS)
+     and plane.enforced == 4 and w._fence_points == BOX,
+     (states(), told(plane)))
+plane = drawn()
+other_off(plane)
+note("FENCE_ENABLE to 0 by another ground station: off on the map",
+     beats(plane, 3.0, lambda: state() == ["off"], more=STATUS)
+     and told(plane) == [], (state(), page[-2:], told(plane)))
+plane.params["FENCE_ENABLE"], plane.enforced = 1.0, 4
+plane._tell("FENCE_ENABLE")
+note("  and to 1 by it: on, and the mission is held against it again",
+     beats(plane, 3.0, lambda: state() == ["on"], more=STATUS)
+     and w._fence_points == BOX, state())
+plane = Plane()
+connect(plane)
+page.clear()
+plane.lose_writes["FENCE_ENABLE"] = 1
+w.on_fence_requested(BOX)
+spin(3.0, lambda: heard("Fence ON requested"))
+plane._tell("FENCE_ENABLE")
+beats(plane, 0.6)
+note("just sent, and an OFF of before the ON: still being sent",
+     shown("setFenceArmed") == "setFenceArmed(false);" and state() == []
+     and w._read_fence is None, page[-2:])
+plane = drawn()
+plane.lose_next["MISSION_COUNT"] = 99
+w.on_fence_requested(OTHERS)
+spin(0.2)
+other_off(plane)
+beats(plane, 0.6)
+note("off while another one is being sent: not called stored",
+     state() == [] and w._read_fence is None, page[-2:])
 
 w.on_disconnect_requested()
 print("")

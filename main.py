@@ -5139,6 +5139,8 @@ class MainWindow(QMainWindow):
         self._pending_fence = []
         # A click on Clear that the aircraft has yet to answer.
         self._fence_clicked = False
+        # The aircraft has said that the fence drawn here is on.
+        self._fence_was_on = False
         # Done, with nothing drawn: the stored fence on again. "asked" while
         # it is read whether it is the one on the map, "sent" until the
         # aircraft says that it is on, "unsure" if it did not. Else None.
@@ -7109,6 +7111,7 @@ class MainWindow(QMainWindow):
     def _fence_off_the_map(self):
         """Nothing is held as a fence any more. The link, or None."""
         self._fence_again = None
+        self._fence_was_on = False
         self._pending_fence = []
         self._fence_points = []
         self._read_fence = None
@@ -7126,6 +7129,7 @@ class MainWindow(QMainWindow):
         if self._pending_fence:
             self.map_view.set_fence_accepted(self._pending_fence)
             self._read_fence = None
+            self._fence_was_on = False
             self._fence_points = self._pending_fence
             self._pending_fence = []
             self._recheck_fence_containment()
@@ -7139,6 +7143,7 @@ class MainWindow(QMainWindow):
         """
         self._pending_fence = []
         self._fence_points = []
+        self._fence_was_on = False
         if (self._read_fence and self.link
                 and self.link.fence_state() == "off"):
             # It is the drawing that failed, not this one.
@@ -7179,6 +7184,13 @@ class MainWindow(QMainWindow):
             elif clicked and self._read_fence:
                 said += " - its points are still on the aircraft"
         self.on_command_feedback(said)
+        if (not enabled and self._fence_was_on and self._read_fence is None
+                and self._fence_points and not self._pending_fence):
+            # It was on, and was switched off from elsewhere: stored there
+            # and off, as after Clear, and shown as after Clear.
+            self._read_fence = [("in", self._fence_points, 0.0)]
+            self.map_view.show_read_fence(self._read_fence)
+        self._fence_was_on = enabled and self._read_fence is None
         if self._read_fence is not None:
             self._show_read_fence_state()
         else:
