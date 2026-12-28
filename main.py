@@ -315,6 +315,7 @@ if CPU_RASTERISATION:
 
 import math
 import html
+import itertools
 import json
 import re
 import time
@@ -3259,6 +3260,12 @@ class WaypointMissionPanel(QGroupBox):
         self._clear_hold_timer.timeout.connect(self._tick_clear_hold)
         self.clear_btn.pressed.connect(self._start_clear_hold)
         self.clear_btn.released.connect(self._cancel_clear_hold)
+        # Held to the end, the aircraft's mission is gone, and the map goes
+        # with it as the button is let go. The click does that - but let go
+        # beside the button there is no click, and the map went on showing a
+        # mission the aircraft did not have.
+        self._clear_hold_done = False
+        self.clear_btn.clicked.connect(self._clear_was_clicked)
 
     def _start_clear_hold(self):
         self._clear_hold_elapsed_ms = 0
@@ -3269,6 +3276,17 @@ class WaypointMissionPanel(QGroupBox):
         self._clear_hold_timer.stop()
         self._clear_hold_elapsed_ms = 0
         self.clear_hold_progress.setValue(0)
+        if self._clear_hold_done:
+            # The click, if there is one, is next.
+            QTimer.singleShot(0, self._clear_let_go_beside)
+
+    def _clear_was_clicked(self):
+        self._clear_hold_done = False
+
+    def _clear_let_go_beside(self):
+        if self._clear_hold_done:
+            self._clear_hold_done = False
+            self.clear_requested.emit()
 
     def _tick_clear_hold(self):
         self._clear_hold_elapsed_ms += self.HOLD_TICK_MS
@@ -3276,6 +3294,7 @@ class WaypointMissionPanel(QGroupBox):
         if self._clear_hold_elapsed_ms >= self.HOLD_DURATION_MS:
             self._clear_hold_timer.stop()
             self.clear_hold_progress.setValue(0)
+            self._clear_hold_done = True
             self.clear_mission_requested.emit()
 
     def set_can_update(self, can_update: bool):
@@ -5073,6 +5092,7 @@ class MainWindow(QMainWindow):
         self._last_alt = 30.0  # default guess used to pre-fill the fly-to dialog
         self._last_lat = None
         self._last_lon = None
+        self._placed = True         # had the last position message a place?
         # One dict per waypoint: {"id", "lat", "lon", "alt"} with alt None
         # meaning "fly the mission default". _sent_mission holds references
         # to the very same dicts, so editing an altitude reaches both.
@@ -5117,9 +5137,22 @@ class MainWindow(QMainWindow):
         self._flight_homes = []
         # Corners handed to the aircraft but not yet acknowledged.
         self._pending_fence = []
+        # A click on Clear that the aircraft has yet to answer.
+        self._fence_clicked = False
         # The fence the aircraft is actually holding, kept so the mission
         # can be checked against it.
         self._fence_points = []
+        # The one on the map came from the aircraft (Read) and not from here:
+        # its shapes, as MavlinkLink._fence_zones gives them.
+        self._read_fence = None
+        # The mission on the map was sent, and the aircraft has not said that
+        # it has it: this may be the only one there is.
+        self._mission_unconfirmed = False
+        # The mission as it stood on the map when Read was pressed.
+        self._read_over = []
+        # The ids of waypoints read. The map numbers those clicked on it,
+        # from 1.
+        self._read_ids = itertools.count(1000001)
         # A home change that has been sent and not yet answered.
         self._home_move_worker = None
         # The vehicle's parameters, and the window showing them.
@@ -5394,6 +5427,8 @@ class MainWindow(QMainWindow):
         self.map_view.fence_requested.connect(self.on_fence_requested)
         self.map_view.home_moved.connect(self.on_home_moved)
         self.map_view.fence_cleared.connect(self.on_fence_cleared)
+        self.map_view.fence_erased.connect(self.on_fence_erased)
+        self.map_view.plan_read_pressed.connect(self.on_read_pressed)
         self.map_view.terrain_upload_pressed.connect(
             self.on_terrain_upload_pressed)
         self.map_view.terrain_upload_requested.connect(
@@ -5511,8 +5546,10 @@ class MainWindow(QMainWindow):
         # The terrain radar is told here and not in on_position, which the
         # same message reaches first: there the course was still the one
         # before, and in a turn the Live AGL slice trailed behind.
-        if self._last_lat is None:
-            return                      # no position yet to look around
+        if self._last_lat is None or not self._placed:
+            # No position yet to look around, or to keep with this speed:
+            # what is held is of the aircraft connected before.
+            return
         self.terrain_worker.update_telemetry(
             self._last_lat, self._last_lon, self._last_heading,
             self._last_groundspeed, course_deg if course_deg >= 0.0 else None)
@@ -5790,7 +5827,7 @@ class MainWindow(QMainWindow):
         # So the ground height can be looked up locally if the aircraft
         # turns out not to know its own. The worker decides how often it
         # is worth actually sampling.
-        placed = not no_position(lat, lon)
+        placed = self._placed = not no_position(lat, lon)
         if placed:
             self.vehicle_terrain_worker.set_position(lat, lon)
         self.horizon.set_heading(heading)
@@ -6972,18 +7009,48 @@ class MainWindow(QMainWindow):
         # as the armed fence when the other one was accepted.
         if link.upload_fence(points):
             self._pending_fence = list(points)
+            self._fence_clicked = False
 
     def on_fence_cleared(self):
-        """The fence is discarded on the map, so switch it off as well."""
-        self._pending_fence = []
-        self._fence_points = []
-        self._recheck_fence_containment()
-        link = self._require_link()
+        """Clear, clicked: the aircraft is to switch its fence off. The
+        points stay there, so it stays on the map, and is shown as off once
+        the aircraft says so. Anything else is off the map."""
+        stays = []
+        if not self._pending_fence:
+            # One on its way has begun with the aircraft forgetting this.
+            stays = self._read_fence or (
+                [("in", self._fence_points, 0.0)] if self._fence_points
+                else [])
+        link = self._fence_off_the_map()
+        if link:
+            if link.cancel_fence_upload():
+                stays = []
+            self._fence_clicked = True
+            link.clear_fence(points=False)
+        if link and stays:
+            self._read_fence = stays
+            self.map_view.show_read_fence(stays)
+            self._show_read_fence_state()
+        else:
+            self.map_view.take_fence_off()
+
+    def on_fence_erased(self):
+        """Clear, held: the aircraft is to forget its points as well."""
+        self._fence_clicked = False
+        link = self._fence_off_the_map()
         if link:
             # One still on its way as well, or it is accepted a moment later
             # and switched on with nothing drawn to show for it.
             link.cancel_fence_upload()
-            link.set_fence_enabled(False)
+            link.clear_fence()
+
+    def _fence_off_the_map(self):
+        """Nothing is held as a fence any more. The link, or None."""
+        self._pending_fence = []
+        self._fence_points = []
+        self._read_fence = None
+        self._recheck_fence_containment()
+        return self._require_link()
 
     def on_fence_uploaded(self):
         """Accepted by the vehicle: enable it, and draw it as real."""
@@ -6995,6 +7062,7 @@ class MainWindow(QMainWindow):
             link.set_fence_enabled(True)
         if self._pending_fence:
             self.map_view.set_fence_accepted(self._pending_fence)
+            self._read_fence = None
             self._fence_points = self._pending_fence
             self._pending_fence = []
             self._recheck_fence_containment()
@@ -7008,9 +7076,18 @@ class MainWindow(QMainWindow):
         """
         self._pending_fence = []
         self._fence_points = []
+        if (self._read_fence and self.link
+                and self.link.fence_state() == "off"):
+            # It is the drawing that failed, not this one.
+            self._read_fence = None
+            self.map_view.take_fence_off()
+        # The one that was read is gone, or whether it is has not been heard:
+        # an upload begins with the aircraft forgetting it.
+        self._read_fence = None
         self._recheck_fence_containment()
         self.map_view.set_fence_failed(
-            reason, bool(self.link and self.link.fence_wiped))
+            reason, bool(self.link and self.link.fence_wiped),
+            bool(self.link and self.link.fence_unsure))
 
     def on_fence_enabled(self, enabled):
         """What the aircraft says its fence is doing.
@@ -7020,9 +7097,176 @@ class MainWindow(QMainWindow):
         asked for - which is why the map draws it differently until the
         aircraft agrees.
         """
-        self.on_command_feedback(
-            "Aircraft confirms geofence %s" % ("ON" if enabled else "OFF"))
-        self.map_view.set_fence_armed(enabled)
+        said = "Aircraft confirms geofence %s" % ("ON" if enabled else "OFF")
+        if not enabled:
+            clicked, self._fence_clicked = self._fence_clicked, False
+            if self.link and self.link.fence_state() in ("on", "reported"):
+                # Switched on beside FENCE_ENABLE, which was 0 already.
+                said = ("FENCE_ENABLE is 0, but the aircraft says a fence is "
+                        "still ON")
+                if clicked:
+                    said += " - hold Clear to delete the fence points"
+            elif clicked and self._read_fence:
+                said += " - its points are still on the aircraft"
+        self.on_command_feedback(said)
+        if self._read_fence is not None:
+            self._show_read_fence_state()
+        else:
+            self.map_view.set_fence_armed(enabled)
+
+    def on_fence_word(self):
+        """In force or not all the same, FENCE_ENABLE as it was. Only a fence
+        that was read is shown with that."""
+        if self._read_fence is not None:
+            self._show_read_fence_state()
+
+    # ---- Read: what is on the aircraft, put on the map --------------------
+
+    def on_read_pressed(self, edited):
+        """The map's Read button. `edited`: the mission on the map has
+        changes the aircraft has not been sent. An Update that did not get
+        through can have left it with none at all."""
+        link = self._require_link()
+        if not link:
+            return
+        unsure = self._sent_mission and self._mission_unconfirmed
+        if (edited or unsure) and (QMessageBox.question(
+                self, "Read",
+                "The aircraft has not confirmed the mission as it is on the "
+                "map now. Read replaces it with what the aircraft has - and "
+                "if that is nothing, it is gone.\n\n"
+                "Read now?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes or link is not self.link):
+            return
+        if link.read_plan():
+            self._read_over = [dict(wp) for wp in self._sent_mission]
+
+    def on_plan_read(self, read):
+        """The mission and the fence aboard, whole: they take the place of
+        the sent ones on the map. What is only drawn stays as it is.
+
+        A mission can have items that are not made here - a takeoff, a jump,
+        a waypoint with a hold time. Each point keeps the item it is, and
+        those before it that are no places, and Update sends them all back as
+        they are (the user's wish, 2026-12-28). It never adds a point nor
+        takes one out, so that a jump goes on naming the same one.
+        """
+        link = self.link
+        if link is None:
+            return
+        if [dict(wp) for wp in self._sent_mission] != self._read_over:
+            self.on_command_feedback(
+                "The mission on the map was changed during the read - press "
+                "Read again")
+            return
+        if not link.take_plan(read):
+            return                      # something else was sent since
+        points, others = [], []
+        for item in read.mission:
+            if not item["placed"]:
+                others.append(item)
+                continue
+            points.append(
+                {"id": next(self._read_ids), "lat": item["lat"],
+                 "lon": item["lon"], "alt": item["alt"], "cmd": item["cmd"],
+                 "frame": item["frame"], "seq": item["seq"], "read": item,
+                 "before": others, "after": []})
+            others = []
+        if points:
+            points[-1]["after"] = others
+        self._sent_mission = points
+        self._mission_unconfirmed = False
+        self._start_undo = self._start_before = None
+        self._mission_link = weakref.ref(link)
+        self._active_wp_id = -1
+        self.map_view.show_read_mission(self._sent_mission)
+        self.waypoint_panel.set_can_update(bool(points))
+        self._mark_active_waypoint()
+        if read.fence is not None:
+            self._pending_fence = []
+            self._read_fence = read.fence
+            self.map_view.show_read_fence(read.fence)
+            self._show_read_fence_state("FENCE_ENABLE" in read.params)
+        self._recheck_waypoint_terrain()
+        self._recheck_fence_containment()
+        self._say_what_was_read(read)
+
+    @staticmethod
+    def _to_send(wp):
+        """A waypoint of the sent mission as the link takes it, with whatever
+        the aircraft had around it when it was read."""
+        def as_it_is(item):
+            return (item["lat"], item["lon"], item["alt"], item["cmd"],
+                    item["frame"], item["raw"])
+
+        point = (wp["lat"], wp["lon"], wp["alt"], wp.get("cmd", "WAYPOINT"),
+                 wp.get("frame", "RELATIVE"))
+        read = wp.get("read")
+        if read is not None:
+            # All that can be new is the height, and the type: its settings
+            # are for the type it was.
+            command, frame, params, x, y, z = read["raw"]
+            if wp["alt"] != read["alt"]:
+                z = float(wp["alt"])
+            if point[3] != read["cmd"]:
+                command = MavlinkLink.MISSION_COMMANDS[point[3]]
+                params = (0, 0, 0, 0)
+            point += ((command, frame, params, x, y, z),)
+        return ([as_it_is(item) for item in wp.get("before", ())] + [point]
+                + [as_it_is(item) for item in wp.get("after", ())])
+
+    def _show_read_fence_state(self, known=True):
+        """On, off or ignored - and the mission is held against it only
+        while it is one plain area, and on or likely so."""
+        state = self.link.read_fence_state() if known and self.link else None
+        self.map_view.set_read_fence_state(state or "unknown")
+        zones = [z for z in self._read_fence if z[0] != "return"]
+        plain = (state in ("on", "reported")
+                 and len(zones) == 1 and zones[0][0] == "in"
+                 and len(zones[0][1]) >= 3)
+        self._fence_points = list(zones[0][1]) if plain else []
+        self._recheck_fence_containment()
+
+    def _say_what_was_read(self, read):
+        def some(count, what):
+            return "%s %s%s" % (count or "no", what, "" if count == 1 else "s")
+
+        said = "Read from the aircraft: " + some(
+            len(self._sent_mission), "waypoint")
+        others = [item for item in read.mission if not item["placed"]]
+        if others:
+            said += ", " + some(len(others), "other item")
+        if read.fence is None:
+            said += ", no answer about the geofence"
+        elif not read.fence:
+            said += ", no geofence"
+        else:
+            state = (self.link.read_fence_state()
+                     if "FENCE_ENABLE" in read.params else None)
+            zones = [z for z in read.fence if z[0] != "return"]
+            shape = (some(len(zones[0][1]), "corner")
+                     if len(zones) == 1 and len(zones[0][1]) > 1
+                     else some(len(zones), "zone"))
+            said += ", geofence with %s (%s)" % (shape, {
+                "on": "ON", "off": "OFF", "ignored": "not in force",
+                "reported": "a fence is ON, FENCE_ENABLE is 0",
+            }.get(state, "ON or OFF not known"))
+        ids = {wp["id"] for wp in self._sent_mission}
+        outside, legs = self._last_fence_warning
+        if ids.intersection(outside) or any(ids.issuperset(l) for l in legs):
+            said += " - part of the mission is outside it"
+        names = []
+        for item in read.mission:
+            name = item["cmd"].replace("_", " ")
+            if not (item["known"] and item["placed"]) and name not in names:
+                names.append(name)
+        if names:
+            # The next line covers the other one. Here it stays.
+            self.messages_panel.add_message(
+                "The mission read has items MavGCS does not make itself: %s. "
+                "Update sends them back unchanged." % ", ".join(names), 6)
+        self.on_command_feedback(said)
 
     # ---- Terrain Upload (see terrain_upload.py) ---------------------------
 
@@ -7433,15 +7677,21 @@ class MainWindow(QMainWindow):
     def _mark_active_waypoint(self):
         """Flying to it means in AUTO: in RTL, LOITER or MANUAL the aircraft
         goes on naming the waypoint it would go back to."""
-        index = self._mission_seq - 1
-        if self._mode == "AUTO" and 0 <= index < len(self._sent_mission):
-            wp_id = int(self._sent_mission[index]["id"])
-        else:
-            wp_id = -1
+        wp_id = -1
+        if self._mode == "AUTO":
+            for index, wp in enumerate(self._sent_mission):
+                if self._aboard_as(index) == self._mission_seq:
+                    wp_id = int(wp["id"])
         if wp_id == self._active_wp_id:
             return
         self._active_wp_id = wp_id
         self.map_view.set_active_waypoint(wp_id)
+
+    def _aboard_as(self, index):
+        """The aircraft's number for a waypoint of the sent mission. Item 0
+        is home; one that was read can have others between that are not
+        places."""
+        return self._sent_mission[index].get("seq", index + 1)
 
     def _set_act_ready(self, on):
         """ACT means something only in AUTO, on a link that is up."""
@@ -7465,13 +7715,19 @@ class MainWindow(QMainWindow):
             self.on_command_feedback(
                 "That waypoint is not on the aircraft - press Start Mission")
             return
-        seq = ids.index(int(wp_id)) + 1     # item 0 is home
-        wp = self._sent_mission[seq - 1]
+        index = ids.index(int(wp_id))
+        seq = self._aboard_as(index)
+        wp = self._sent_mission[index]
+        if wp.get("cmd", "WAYPOINT") not in self.WAYPOINT_CMD_NAMES:
+            self.on_command_feedback(
+                "ACT does not go to %s" % wp["cmd"].replace("_", " "))
+            return
         question = None
         if "LAND" in (link.mission_item_type(seq), wp.get("cmd")):
             question = ("Waypoint %d is a landing. The aircraft will fly there "
                         "now and land.\n\nStart the landing?" % seq)
-        elif self._armed and link.mission_item_type(self._mission_seq) == "LAND":
+        elif self._armed and link.mission_item_type(
+                self._mission_seq) in ("LAND", "VTOL_LAND"):
             question = ("The aircraft is landing. It will break the landing off "
                         "and fly to waypoint %d.\n\nBreak off the landing?" % seq)
         if question is not None and QMessageBox.question(
@@ -7726,6 +7982,7 @@ class MainWindow(QMainWindow):
         # Keep the markers on the map as a visible record of what was
         # sent - only remove them when the user explicitly clicks Clear.
         self._waypoint_queue = []
+        self._mission_unconfirmed = True
         self.map_view.commit_waypoints()
         self.map_view.note_mission_sending(self._sent_mission, alt)
         self.waypoint_panel.set_count(0)
@@ -7735,6 +7992,7 @@ class MainWindow(QMainWindow):
         edited altitudes as unsent. Driven by the acknowledgement rather
         than by pressing send, so a failed upload stays flagged."""
         self._start_undo = self._start_before = None
+        self._mission_unconfirmed = False
         self.map_view.mark_mission_sent()
 
     def on_mission_start_failed(self):
@@ -7769,6 +8027,7 @@ class MainWindow(QMainWindow):
                 wp.clear()
                 wp.update(was)
         self._waypoint_queue, self._sent_mission = self._sent_mission, []
+        self._mission_unconfirmed = False
         kept = bool(before and before[0] and self.link is not None
                     and self.link.old_mission_kept)
         if kept:
@@ -7808,13 +8067,12 @@ class MainWindow(QMainWindow):
                 return
         default = self._mission_default_alt if self._mission_default_alt else self._last_alt
         if link.upload_and_start_mission(
-            [(w["lat"], w["lon"], w["alt"], w.get("cmd", "WAYPOINT"),
-              w.get("frame", "RELATIVE"))
-             for w in self._sent_mission],
+            [item for w in self._sent_mission for item in self._to_send(w)],
             default,
             restart=False,
         ):
             self._mission_link = weakref.ref(link)
+            self._mission_unconfirmed = True
             self.map_view.note_mission_sending(self._sent_mission, default)
 
     @staticmethod
@@ -7889,9 +8147,11 @@ class MainWindow(QMainWindow):
         self.link.gps_quality_update.connect(self.sensor_panel.set_gps_quality)
         self.link.fence_uploaded.connect(self.on_fence_uploaded)
         self.link.fence_enabled_update.connect(self.on_fence_enabled)
+        self.link.fence_word_update.connect(self.on_fence_word)
         self.link.terrain_follow_update.connect(
             self.map_view.set_terrain_follow)
         self.link.fence_failed.connect(self.on_fence_failed)
+        self.link.plan_read.connect(self.on_plan_read)
         self.link.set_home_result.connect(self.on_set_home_result)
         self.link.param_progress.connect(self.on_param_progress)
         self.link.params_ready.connect(self.on_params_ready)
@@ -7965,6 +8225,10 @@ class MainWindow(QMainWindow):
                              self.map_view, self.messages_panel):
                 QCoreApplication.sendPostedEvents(
                     receiver, QEvent.Type.MetaCall.value)
+            if self.link.cut_off_fence_upload():
+                # Left as it was, the old one came back as "armed" on
+                # connecting again, and the aircraft had none.
+                self.on_fence_failed("disconnected")
             self.link = None
         self.connection_panel.set_connected(False)
         self._clear_link_line()
@@ -8081,6 +8345,7 @@ class MainWindow(QMainWindow):
         reading ARMED while the button cleared it properly.
         """
         self._reset_vehicle_state()
+        self._fence_clicked = False
         # The parameters belong to the vehicle that has gone. Left on
         # screen they read as this one's, and the next vehicle may not be
         # the same airframe at all.

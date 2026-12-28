@@ -17,6 +17,7 @@ a flight over.
 """
 
 import hashlib
+import http.client
 import json
 import re
 import sys
@@ -125,7 +126,9 @@ class UpdateChecker(QThread):
                 msg = f"GitHub returned HTTP {e.code}."
             self.result_ready.emit(self._result(error=msg))
             return
-        except (urllib.error.URLError, OSError) as e:
+        except (urllib.error.URLError, OSError,
+                http.client.HTTPException) as e:
+            # The last is a reply cut off half-way, which is not an OSError.
             self.result_ready.emit(
                 self._result(error=f"Could not reach GitHub: {e}"))
             return

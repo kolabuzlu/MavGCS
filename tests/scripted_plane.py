@@ -10,11 +10,21 @@ and checked against ArduPlane SITL, 2026-12-26:
 
 - MISSION_CLEAR_ALL is refused while armed and flying the mission in AUTO.
   Anywhere else it is obeyed, and with the list goes the place in it
-  (AP_Mission::clear). MISSION_COUNT keeps the place.
+  (AP_Mission::clear). MISSION_COUNT keeps the place. Disarmed in AUTO it is
+  obeyed too, and without a mission the aircraft goes to RTL by itself.
 - A mission item with current=3 is Change Altitude, and draws a MISSION_ACK
   like the one that ends an upload.
+- MISSION_REQUEST_LIST is answered with a MISSION_COUNT of that type. While
+  an upload is going on, or has stopped half-way within the last eight
+  seconds, that and MISSION_CLEAR_ALL are refused. (Only asked for here by
+  `receiving`: the uploads of the other checks are not timed.)
+- An item is given back in the frames that are not _INT, a landing with a 1
+  in its last parameter, and item 0 of a mission is home.
 - FENCE_TYPE is read into what is enforced only when FENCE_ENABLE changes
-  (AC_Fence::update). MAV_CMD_DO_FENCE_ENABLE adds the types it names.
+  (AC_Fence::update). MAV_CMD_DO_FENCE_ENABLE adds the types it names, or
+  takes them away, and FENCE_ENABLE stays as it is.
+- SYS_STATUS has a fence as present if it is in FENCE_TYPE, a polygon only
+  with points; and as enabled if any is enforced and FENCE_ACTION is not 0.
 """
 
 import collections
@@ -49,6 +59,8 @@ class Plane:
         self.place = 0                  # the waypoint being flown to
         self.coming = None              # an upload: [type, count, items]
         self.stop_asking_at = None      # stall an upload at this item
+        self.receiving = False          # refuse, as half-way in an upload
+        self.one_list_only = False      # a firmware from before fence lists
         self.enforced = self._from_type() if self.params["FENCE_ENABLE"] else 0
         self.heard = []                 # what the link sent
         self.target_system = self.target_component = 0
@@ -62,6 +74,19 @@ class Plane:
 
     def _from_type(self):
         return int(self.params["FENCE_TYPE"]) & ~8
+
+    def _there(self):
+        there = int(self.params["FENCE_TYPE"])
+        return there if self.items[1] else there & ~POLYGON
+
+    def status(self, times=2):
+        """SYS_STATUS, as it comes every second."""
+        bit = M.MAV_SYS_STATUS_GEOFENCE
+        there = bit if self._there() else 0
+        on = there if self.enforced and self.params["FENCE_ACTION"] else 0
+        for _ in range(times):
+            self.say(M.MAVLink_sys_status_message(
+                there, on, there, 0, 12000, 100, 80, 0, 0, 0, 0, 0, 0))
 
     def _heartbeat(self):
         return M.MAVLink_heartbeat_message(
@@ -144,6 +169,19 @@ class Plane:
             if msg.param_id == "FENCE_ENABLE" and was != msg.param_value:
                 self.enforced = self._from_type() if msg.param_value else 0
             self._tell(msg.param_id)
+        elif t in ("MISSION_CLEAR_ALL", "MISSION_REQUEST_LIST") and (
+                self.receiving):
+            self._ack(M.MAV_MISSION_DENIED if t == "MISSION_REQUEST_LIST"
+                      else M.MAV_MISSION_ERROR, msg.mission_type)
+        elif t == "MISSION_REQUEST_LIST":
+            kind = 0 if self.one_list_only else msg.mission_type
+            self.say(M.MAVLink_mission_count_message(
+                255, 190, len(self.items[kind]), kind))
+        elif t == "MISSION_REQUEST_INT":
+            self._give(msg.mission_type, msg.seq)
+        elif t == "MISSION_CLEAR_ALL" and self.one_list_only:
+            self.items[0] = []
+            self._ack(M.MAV_MISSION_ACCEPTED, 0)
         elif t == "MISSION_CLEAR_ALL":
             self.coming = None
             if msg.mission_type == 0 and self.armed and self.mode == AUTO:
@@ -152,6 +190,8 @@ class Plane:
             self.items[msg.mission_type] = []
             if msg.mission_type == 0:
                 self.place = 0
+                if self.mode == AUTO:
+                    self.report(mode=11)        # RTL
             self._ack(M.MAV_MISSION_ACCEPTED, msg.mission_type)
         elif t == "MISSION_COUNT":
             self.coming = [msg.mission_type, msg.count, []]
@@ -178,14 +218,37 @@ class Plane:
                 self.report(mode=int(msg.param2))
             elif msg.command == M.MAV_CMD_DO_FENCE_ENABLE:
                 named = int(msg.param2) or 15
-                there = int(self.params["FENCE_TYPE"])
-                if not self.items[1]:
-                    there &= ~POLYGON
-                if there & named:
+                there = self._there()
+                if not msg.param1:
+                    self.enforced &= ~named
+                elif there & named:
                     self.enforced |= there & named
                 else:
                     result = M.MAV_RESULT_FAILED
             self.say(M.MAVLink_command_ack_message(msg.command, result))
+
+    HOME = (40.66, 30.105, 1116.09)
+
+    def _give(self, kind, seq):
+        """An item of the list held: as it was sent, or as a tuple (command,
+        frame, (param1..4), lat, lon, alt)."""
+        if seq >= len(self.items[kind]):
+            self._ack(M.MAV_MISSION_INVALID_SEQUENCE, kind)
+            return
+        item = self.items[kind][seq]
+        if kind == 0 and seq == 0:
+            item = (16, 0, (0, 0, 0, 0)) + self.HOME
+        elif not isinstance(item, tuple):
+            item = (item.command, item.frame,
+                    (item.param1, item.param2, item.param3, item.param4),
+                    item.x / 1e7, item.y / 1e7, item.z)
+        command, frame, params, lat, lon, alt = item
+        if command == M.MAV_CMD_NAV_LAND and not params[3]:
+            params = params[:3] + (1,)
+        self.say(M.MAVLink_mission_item_int_message(
+            255, 190, seq, {5: 0, 6: 3, 11: 10}.get(frame, frame), command, 0,
+            1, *params, int(round(lat * 1e7)), int(round(lon * 1e7)), alt,
+            kind))
 
     def _tell(self, name):
         self.say(M.MAVLink_param_value_message(

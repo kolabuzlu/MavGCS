@@ -38,7 +38,7 @@ def no_network(*_a, **_k):
 
 urllib.request.urlopen = no_network
 
-from PySide6.QtCore import QEvent, QEventLoop, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QFocusEvent, QImage, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QApplication, QDialogButtonBox, QDoubleSpinBox,
@@ -572,6 +572,29 @@ w.on_disconnect_requested()
 note("lost on the ground, disarmed: as before", state() == "NOT READY TO ARM",
      state())
 
+# A fence half-way up when Disconnect is pressed: neither it nor the one
+# before is to come back as armed.
+half, failed = Plane(FENCE_ENABLE=1.0), []
+half.stop_asking_at = 2
+mavlink_link._open_mavlink_connection = lambda *_a, **_k: half
+w.on_connect_requested("scripted")
+spin(20.0, lambda: half.report(armed=False) or w._was_connected)
+told, w.map_view.set_fence_failed = (w.map_view.set_fence_failed,
+                                     lambda *a: failed.append(a))
+box = [(40.0, 29.0), (40.1, 29.0), (40.1, 29.1)]
+w._fence_points = [(41.0, 29.0), (41.1, 29.0), (41.1, 29.1)]
+w.on_fence_requested(box)
+spin(20.0, lambda: len(half.sent("MISSION_ITEM_INT")) == 2)
+w.on_disconnect_requested()
+note("a fence half-way up: said on the map, and the old one is not believed",
+     failed == [("disconnected", True, False)] and not w._pending_fence
+     and not w._fence_points, failed)
+w.on_connect_requested("scripted")
+spin(20.0, lambda: half.report(armed=False) or w._was_connected)
+w.on_disconnect_requested()
+note("none on its way: nothing is said of one", len(failed) == 1, failed)
+w.map_view.set_fence_failed = told
+
 print("")
 print("8. Clear in AUTO")
 WORD = "Map cleared - the aircraft is still flying its mission"
@@ -609,6 +632,34 @@ note("held for 3 s it goes from the aircraft too: not said",
 w.link = None
 w._was_connected = False
 w._flight_stats = app_main.FlightStats()
+
+panel, did = app_main.WaypointMissionPanel(), []
+panel.HOLD_DURATION_MS = 200
+panel.clear_mission_requested.connect(lambda: did.append("aircraft"))
+panel.clear_requested.connect(lambda: did.append("map"))
+panel.show()
+button = panel.clear_btn
+on, beside = button.rect().center(), QPoint(button.width() + 40, 5)
+
+
+def hold(until, end):
+    did.clear()
+    QTest.mousePress(button, Qt.LeftButton, Qt.NoModifier, on)
+    spin(20.0 if until else 0.05, lambda: until and did)
+    QTest.mouseMove(button, end)
+    QTest.mouseRelease(button, Qt.LeftButton, Qt.NoModifier, end)
+    spin(0.1)
+    return did
+
+
+note("held to the end, let go on the button: both, once",
+     hold(True, on) == ["aircraft", "map"], did)
+note("held to the end, let go beside it: both as well, once",
+     hold(True, beside) == ["aircraft", "map"], did)
+note("a click: the map only", hold(False, on) == ["map"], did)
+note("pressed, and slid off before the end: nothing",
+     hold(False, beside) == [], did)
+panel.close()
 
 w.close()
 print("")

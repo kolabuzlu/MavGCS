@@ -418,6 +418,26 @@ LEAFLET_HTML = """
     font-family: sans-serif; font-size: 11px; font-weight: 700;
     text-align: center; z-index: 1000; user-select: none;
   }
+  /* The Read button's own box, to the right of the trail controls by as
+     much as those are of the cache panel. Hung on them and not given a
+     place of its own, as they are as wide as the font makes their words;
+     and out of their row, so that they are no wider for it. */
+  #read-control {
+    position: absolute; top: 0; left: 100%; margin-left: 10px;
+    box-sizing: border-box; height: 100%;
+    background: rgba(0,0,0,0.6);
+    padding: 4px 8px; border-radius: 4px;
+    display: flex; align-items: center;
+  }
+  /* A window too narrow for it there: it would be under the layer selector
+     or off the map, and bring a scroll bar. Below the row, then, clear of
+     the video button. */
+  @media (max-width: 894px) {
+    #read-control {
+      position: fixed; top: 76px; left: auto; right: 220px;
+      margin-left: 0; height: 24px;
+    }
+  }
   /* Map and Terrain side by side rather than stacked. */
   #tilecache-control .tc-cols { display: flex; gap: 10px; }
   #tilecache-control .tc-col { flex: 1; min-width: 0; }
@@ -613,6 +633,14 @@ LEAFLET_HTML = """
     <label for="vectors-checkbox" style="cursor: pointer; user-select: none;"
            title="Ground track, nose heading, bearing to waypoint and the current turn"
            >Vectors</label>
+    <div id="read-control">
+        <button id="plan-read" onclick="readPlanPressed();"
+                title="Read the mission and the geofence that are on the aircraft, and show them on the map"
+                style="background: rgba(255,255,255,0.12); color: #fff;
+                       border: 1px solid rgba(255,255,255,0.25); border-radius: 3px;
+                       font-family: sans-serif; font-size: 11px; padding: 1px 6px;
+                       cursor: pointer;">Read</button>
+    </div>
 </div>
 <div id="fence-control" style="
     /* Directly under the trail controls, same left edge and the same
@@ -636,8 +664,10 @@ LEAFLET_HTML = """
                    border: 1px solid rgba(255,255,255,0.25); border-radius: 3px;
                    font-family: sans-serif; font-size: 11px; padding: 1px 6px;
                    margin-left: 6px; cursor: pointer;">Done</button>
-    <button id="fence-clear" onclick="clearFence();"
-            title="Discard the drawing and switch the fence off"
+    <button id="fence-clear" onclick="fenceClearClicked(event);"
+            onpointerdown="fenceHoldBegin(event);" onpointerup="fenceHoldEnd();"
+            onpointerleave="fenceHoldEnd();" onpointercancel="fenceHoldEnd();"
+            title="Click: discard the drawing and switch the fence off.&#10;Hold 3s: also delete its points from the aircraft."
             style="background: rgba(255,255,255,0.12); color: #fff;
                    border: 1px solid rgba(255,255,255,0.25); border-radius: 3px;
                    font-family: sans-serif; font-size: 11px; padding: 1px 6px;
@@ -1382,6 +1412,9 @@ function applyWaypoint(id) {
         // wpTypeChanged() has normally put 0 in the box already; this
         // catches a landing applied with nothing usable in it at all.
         if (cmd === 'LAND' && !isFinite(v)) { v = 0; }
+        // One read from the aircraft can be below home. Without its minus it
+        // was sent back as far above, with nothing typed but Apply.
+        if (m._wpAlt < 0 && /^ *-/.test(altEl ? altEl.value : '')) { v = -v; }
         if (isFinite(v)) {
             m._wpAlt = v;
             if (bridge) { bridge.waypointAltChanged(id, v); }
@@ -2587,16 +2620,73 @@ function finishFence() {
     setFenceDrawing(false);
 }
 
-function clearFence() {
-    if (fenceLive) { fenceLive.unbindTooltip(); }
+// Clear, clicked, switches the fence off. Its points stay on the aircraft,
+// and so it stays on the map, as OFF. Held, as Clear of the waypoints is,
+// the aircraft forgets them as well. The user's wish, 2026-12-28.
+//
+// The hold is counted and not timed: a click during which the page stood
+// still for some seconds is a click all the same.
+var FENCE_HOLD_TICKS = 60, FENCE_HOLD_TICK_MS = 50;     // 3 s, as there
+var fenceHoldTimer = null, fenceHoldTicks = 0, fenceHoldDone = false;
+
+function fenceHoldFill(percent) {
+    var plain = 'rgba(255,255,255,0.12)';
+    document.getElementById('fence-clear').style.background = percent
+        ? 'linear-gradient(to right, #d32f2f ' + percent + '%, ' + plain
+          + ' ' + percent + '%)' : plain;
+}
+
+function fenceHoldBegin(e) {
+    if (e.button) { return; }
+    fenceHoldEnd();
+    fenceHoldDone = false;
+    fenceHoldTimer = setInterval(fenceHoldTick, FENCE_HOLD_TICK_MS);
+}
+
+function fenceHoldTick() {
+    fenceHoldTicks += 1;
+    fenceHoldFill(100 * fenceHoldTicks / FENCE_HOLD_TICKS);
+    if (fenceHoldTicks < FENCE_HOLD_TICKS) { return; }
+    fenceHoldEnd();
+    fenceHoldDone = true;
+    clearFence(true);
+}
+
+// Let go, slid off the button, or another window in front.
+function fenceHoldEnd() {
+    if (fenceHoldTimer === null) { return; }
+    clearInterval(fenceHoldTimer);
+    fenceHoldTimer = null;
+    fenceHoldTicks = 0;
+    fenceHoldFill(0);
+}
+window.addEventListener('blur', fenceHoldEnd);
+
+function fenceClearClicked(e) {
+    // The click that ends a hold. One from the keyboard has no detail.
+    if (fenceHoldDone && e.detail) { fenceHoldDone = false; return; }
+    clearFence(false);
+}
+
+function clearFence(erase) {
     for (var i = 0; i < fenceMarkers.length; i++) { map.removeLayer(fenceMarkers[i]); }
     fenceMarkers = [];
     fencePoints = [];
     if (fenceShape) { map.removeLayer(fenceShape); fenceShape = null; }
-    if (fenceLive) { map.removeLayer(fenceLive); fenceLive = null; }
-    fenceNotSent = false;
     setFenceDrawing(false);
-    bridge.fenceCleared();
+    // Clicked, Python says whether the other one is aboard, and stays.
+    if (erase) { takeFenceOff(); bridge.fenceErased(); }
+    else { bridge.fenceCleared(); }
+}
+
+function takeFenceOff() {
+    if (fenceLive) {
+        fenceLive.unbindTooltip();
+        map.removeLayer(fenceLive);
+        fenceLive = null;
+    }
+    fenceNotSent = false;
+    fenceInDoubt = false;
 }
 
 // Called once the aircraft has accepted it: the dashed drawing becomes a
@@ -2625,14 +2715,18 @@ function setFenceAccepted(pts) {
     fencePoints = [];
     fenceArmed = false;
     fenceNotSent = false;
+    fenceInDoubt = false;
     refreshFenceButtons();
 }
 
 // Whether the aircraft has told us its fence is on. Only an echoed
 // FENCE_ENABLE sets this; asking for it does not.
 var fenceArmed = false;
-// The shape on the map is certainly not one the aircraft has.
+// The shape on the map is not one the aircraft is known to have.
 var fenceNotSent = false;
+// It was the aircraft's, and one that was to replace it failed: whether it
+// had been dropped for that by then, nobody has heard.
+var fenceInDoubt = false;
 
 function setFenceArmed(on) {
     fenceArmed = !!on;
@@ -2640,6 +2734,18 @@ function setFenceArmed(on) {
     // The aircraft's fence is on, but it is not this one: that failed, and
     // it goes on saying so until one is accepted or it is cleared.
     if (fenceNotSent) { return; }
+    if (fenceInDoubt) {
+        // A fence is on. Drawn as armed, it was one the aircraft had no
+        // points of.
+        if (fenceArmed) {
+            fenceLive.unbindTooltip();
+            fenceLive.bindTooltip(
+                'NOT CONFIRMED - a geofence is ON, press Read to see it',
+                {permanent: true, direction: 'center',
+                 className: 'fence-state fence-state-failed'});
+        }
+        return;
+    }
     fenceLive.setStyle(fenceArmed
         ? {color: '#ff9800', dashArray: null, weight: 3, fillOpacity: 0.08}
         : {color: '#ff9800', dashArray: '6,5', weight: 2, fillOpacity: 0.05});
@@ -2661,9 +2767,11 @@ function setFenceArmed(on) {
 // looking at when they wonder whether it worked.
 //
 // wiped: the aircraft had already dropped the fence it held. Without that,
-// one accepted before may well be in force still, and the aircraft saying
-// its fence is on goes on being believed.
-function setFenceFailed(reason, wiped) {
+// one accepted before may be in force still, or not: the aircraft saying
+// that a fence is on is passed on, and not that it is this one.
+//
+// unsure: only its last answer is missing, so it may have this one.
+function setFenceFailed(reason, wiped, unsure) {
     if (!fenceLive) {
         // Nothing was ever accepted, so it is the drawing that failed.
         if (!fenceShape) { return; }
@@ -2672,13 +2780,136 @@ function setFenceFailed(reason, wiped) {
         wiped = true;
     }
     fenceArmed = false;
-    if (wiped) { fenceNotSent = true; }
+    if (wiped) { fenceNotSent = true; } else { fenceInDoubt = true; }
     fenceLive.setStyle({color: '#d32f2f', weight: 3, dashArray: '6,5',
                         fillOpacity: 0.06});
     fenceLive.unbindTooltip();
-    fenceLive.bindTooltip('NOT SENT - ' + (reason || 'upload failed'),
+    fenceLive.bindTooltip((unsure ? 'NOT CONFIRMED - ' : 'NOT SENT - ')
+                          + (reason || 'upload failed'),
                           {permanent: true, direction: 'center',
                            className: 'fence-state fence-state-failed'});
+}
+
+// ---- read: what is on the aircraft ------------------------------------
+// Python reads it and hands it over whole. It takes the place of what was
+// sent before, waypoints and fence, because that is what it is. What is
+// only being drawn - yellow points, the corners of a fence - stays.
+function readPlanPressed() {
+    var edited = false;
+    for (var i = 0; i < sentLayers.length; i++) {
+        var m = sentLayers[i];
+        if (m && m._wpId && wpIsDirty(m)) { edited = true; }
+    }
+    if (bridge) { bridge.planReadPressed(edited); }
+}
+
+// [[id, number on the aircraft, lat, lon, altitude, type, frame, whether
+// that is a type of ours], ...]
+function showReadMission(points) {
+    for (var i = 0; i < sentLayers.length; i++) {
+        map.removeLayer(sentLayers[i]);
+        var at = allWaypointLayers.indexOf(sentLayers[i]);
+        if (at >= 0) { allWaypointLayers.splice(at, 1); }
+    }
+    replacedLayers = [];
+    sentLayers = [];
+    var places = [];
+    for (var j = 0; j < points.length; j++) {
+        places.push([points[j][2], points[j][3]]);
+        sentLayers.push(readWaypoint(points[j]));
+    }
+    if (points.length) {
+        sentLayers.push(L.polyline(places, {
+            color: '#5b6b78', weight: 2, dashArray: '6,6', opacity: 0.7
+        }).addTo(map));
+    }
+    allWaypointLayers = allWaypointLayers.concat(sentLayers);
+}
+
+function readWaypoint(p) {
+    var m = L.marker([p[2], p[3]], {icon: waypointIcon(p[1], true)}).addTo(map);
+    m._wpId = p[0];
+    m._wpNum = p[1];
+    m._wpAlt = m._wpSentAlt = p[4];
+    m._wpCmd = m._wpSentCmd = p[5];
+    m._wpFrame = p[6];
+    m._wpSent = true;
+    if (p[5] !== 'WAYPOINT' && !WP_CMD_BADGES[p[5]]) {
+        WP_CMD_BADGES[p[5]] = [p[5].replace(/_/g, ' '), '#cfd8e0'];
+    }
+    refreshWpIcon(m);
+    m.bindPopup(function () {
+        return p[7] ? wpPopupHtml(m) : wpOtherPopupHtml(m);
+    });
+    return m;
+}
+
+// A waypoint of a type that is not made here: there is nothing in it to
+// change, and Update sends it back as it came.
+function wpOtherPopupHtml(m) {
+    return '<div style="text-align:center;min-width:150px">' +
+           '<b>Waypoint ' + m._wpNum + '</b>' +
+           '<div style="margin:4px 0">' + m._wpCmd.replace(/_/g, ' ') +
+           '</div>' +
+           '<div style="margin:4px 0">' + m._wpAlt + ' m' + wpFrameNote(m) +
+           '</div>' +
+           '<div style="font-size:10px;color:#aaa">Update sends it back ' +
+           'unchanged</div></div>';
+}
+
+// The aircraft's fence, every shape of it: [[kind, [[lat, lon], ...],
+// radius], ...]. Filled red is where it must not go. As one layer, so that
+// all that is done to a fence sent from here can be done to it.
+function showReadFence(zones) {
+    if (fenceLive) { fenceLive.unbindTooltip(); map.removeLayer(fenceLive); }
+    fenceLive = null;
+    fenceArmed = false;
+    fenceNotSent = false;
+    fenceInDoubt = false;
+    if (!zones.length) { return; }
+    var shapes = [];
+    for (var i = 0; i < zones.length; i++) {
+        var kind = zones[i][0], places = zones[i][1], radius = zones[i][2];
+        var style = {color: '#ff9800', weight: 2, dashArray: '6,5',
+                     fillOpacity: 0.05};
+        if (kind === 'out') {
+            style.fillColor = '#d32f2f';
+            style.fillOpacity = 0.25;
+        }
+        if (kind === 'return') {
+            style.radius = 5;
+            shapes.push(L.circleMarker(places[0], style));
+        } else if (radius > 0) {
+            style.radius = radius;
+            shapes.push(L.circle(places[0], style));
+        } else {
+            shapes.push(L.polygon(places, style));
+        }
+    }
+    fenceLive = L.featureGroup(shapes).addTo(map);
+}
+
+var READ_FENCE_LABELS = {
+    off: 'GEOFENCE OFF - stored on the aircraft',
+    ignored: 'GEOFENCE NOT IN FORCE - FENCE_TYPE leaves it out',
+    unknown: 'GEOFENCE - no answer whether it is ON',
+    reported: 'GEOFENCE - the aircraft says a fence is ON (FENCE_ENABLE is 0)',
+};
+
+function setReadFenceState(state) {
+    fenceArmed = (state === 'on');
+    if (!fenceLive || fenceNotSent) { return; }
+    fenceLive.setStyle(fenceArmed
+        ? {color: '#ff9800', dashArray: null, weight: 3}
+        : {color: '#ff9800', dashArray: '6,5', weight: 2});
+    fenceLive.unbindTooltip();
+    if (fenceArmed) {
+        fenceLive.bindTooltip('Geofence ON', {sticky: true});
+    } else {
+        fenceLive.bindTooltip(READ_FENCE_LABELS[state],
+                              {permanent: true, direction: 'center',
+                               className: 'fence-state fence-state-wait'});
+    }
 }
 
 // ---- terrain upload --------------------------------------------------
@@ -3943,7 +4174,9 @@ class Bridge(QObject):
     terrain_follow_requested = Signal(bool)
     fence_requested = Signal(list)
     fence_cleared = Signal()
+    fence_erased = Signal()
     home_moved = Signal(float, float)
+    plan_read_pressed = Signal(bool)
     terrain_upload_pressed = Signal()
     terrain_upload_requested = Signal(list)
     terrain_upload_stopped = Signal()
@@ -3992,6 +4225,14 @@ class Bridge(QObject):
     @Slot()
     def fenceCleared(self):
         self.fence_cleared.emit()
+
+    @Slot()
+    def fenceErased(self):
+        self.fence_erased.emit()
+
+    @Slot(bool)
+    def planReadPressed(self, edited):
+        self.plan_read_pressed.emit(edited)
 
     @Slot()
     def terrainUploadPressed(self):
@@ -4071,7 +4312,9 @@ class MapView(QWebEngineView):
     terrain_follow_requested = Signal(bool)
     fence_requested = Signal(list)
     fence_cleared = Signal()
+    fence_erased = Signal()
     home_moved = Signal(float, float)
+    plan_read_pressed = Signal(bool)
     terrain_upload_pressed = Signal()
     terrain_upload_requested = Signal(list)
     terrain_upload_stopped = Signal()
@@ -4111,8 +4354,12 @@ class MapView(QWebEngineView):
             self.fence_requested, Qt.ConnectionType.QueuedConnection)
         self._bridge.fence_cleared.connect(
             self.fence_cleared, Qt.ConnectionType.QueuedConnection)
+        self._bridge.fence_erased.connect(
+            self.fence_erased, Qt.ConnectionType.QueuedConnection)
         self._bridge.home_moved.connect(
             self.home_moved, Qt.ConnectionType.QueuedConnection)
+        self._bridge.plan_read_pressed.connect(
+            self.plan_read_pressed, Qt.ConnectionType.QueuedConnection)
         self._bridge.terrain_upload_pressed.connect(
             self.terrain_upload_pressed, Qt.ConnectionType.QueuedConnection)
         self._bridge.terrain_upload_requested.connect(
@@ -4484,10 +4731,29 @@ class MapView(QWebEngineView):
         self._run_js("setTerrainUploadState(%s, %s);"
                      % (json.dumps(str(state)), json.dumps(str(text))))
 
-    def set_fence_failed(self, reason, wiped=False):
+    def show_read_mission(self, waypoints):
+        """The mission read from the aircraft, in place of the sent one."""
+        self._run_js("showReadMission(%s);" % json.dumps(
+            [[w["id"], w["seq"], w["lat"], w["lon"], w["alt"], w["cmd"],
+              w["frame"], w["read"]["known"]] for w in waypoints]))
+
+    def show_read_fence(self, zones):
+        """The fence read from the aircraft, in place of the sent one."""
+        self._run_js("showReadFence(%s);" % json.dumps(zones))
+
+    def take_fence_off(self):
+        """No fence on the map any more, but for one being drawn."""
+        self._run_js("takeFenceOff();")
+
+    def set_read_fence_state(self, state):
+        """on, off, ignored or unknown."""
+        self._run_js("setReadFenceState(%s);" % json.dumps(state))
+
+    def set_fence_failed(self, reason, wiped=False, unsure=False):
         """The upload did not get there - say so on the shape itself."""
-        self._run_js("setFenceFailed(%s, %s);" % (
-            json.dumps(str(reason)), json.dumps(bool(wiped))))
+        self._run_js("setFenceFailed(%s, %s, %s);" % (
+            json.dumps(str(reason)), json.dumps(bool(wiped)),
+            json.dumps(bool(unsure))))
 
     def set_active_waypoint(self, wp_id):
         """Mark the leg being flown. -1 clears it."""

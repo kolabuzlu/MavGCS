@@ -302,9 +302,11 @@ class LinkHealth:
         self._offsets = deque()
 
     def on_frame(self, now, key, seq, from_vehicle, boot_ms=None,
-                 checked=True):
-        """One frame arrived on this link."""
-        self.seq.count(key, seq, now, checked)
+                 checked=True, counts=True):
+        """One frame arrived on this link. `counts`: a gap before it is a
+        loss of this link."""
+        if counts:
+            self.seq.count(key, seq, now, checked)
         if not from_vehicle:
             return
         self.received += 1

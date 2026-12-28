@@ -59,6 +59,7 @@ class Link:
     ASKED_MODE_S = MavlinkLink.ASKED_MODE_S
     BUTTON_MODES = MavlinkLink.BUTTON_MODES
     _drop_orders = MavlinkLink._drop_orders
+    _mode_sends = ()
 
     def __init__(self, delivery=1.0):
         self._send_lock = threading.RLock()     # as the link's own is

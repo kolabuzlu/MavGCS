@@ -426,6 +426,8 @@ def queue(*ids):
 def failing():
     plane = Plane()
     connect(plane)
+    plane.report()                      # armed: else Start changes no mode
+    spin(4.0, lambda: w.link._was_armed)
     plane.lose_next = {"MISSION_CLEAR_ALL": 1}
     w._waypoint_queue = queue(1, 2, 3)
     w._sent_mission = []

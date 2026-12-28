@@ -412,7 +412,15 @@ print("")
 print("4. the radio goes silent")
 
 
+def tell_home(plane):
+    """As ArduPilot does when asked. Not told, it is asked again, and this
+    plane's "accepted" to that would be no silence."""
+    plane.say(M.MAVLink_home_position_message(
+        406600000, 301050000, 1116090, 0, 0, 0, (1, 0, 0, 0), 0, 0, 0))
+
+
 with Link() as it:
+    tell_home(it.plane)
     it.beat(1.5)
     note("while it talks: no silence, and a loss",
          it.stats and not it.stats[-1].get("silent_s")
@@ -441,6 +449,7 @@ with Link() as it:
         return hear(*a, **k)
 
     it.plane.recv_match = recv_match
+    tell_home(it.plane)
     end = time.time() + 6
     while time.time() < end and not (it.link._multi and it.link._said_connected
                                      and it.link._links[0].conn is not None):
@@ -460,6 +469,7 @@ MavlinkLink.LINK_REOPEN_S = reopen_s
 print("")
 print("5. another aircraft on the same port")
 with Link() as it:
+    tell_home(it.plane)
     other = M.MAVLink(None, srcSystem=2, srcComponent=1)
     companion = M.MAVLink(None, srcSystem=42, srcComponent=191)
 

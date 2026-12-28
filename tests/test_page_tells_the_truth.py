@@ -30,6 +30,22 @@ And this one between V2.5.5 and the version after it:
 
 11. The compass did not turn until the aircraft had a position, and stood
     still at the heading of the one connected before.
+
+And the Read button, new after V2.6.1:
+
+12. What was read takes the place of what was sent, and only of that.
+
+And the user's wish of 2026-12-28:
+
+13. Clear of the geofence, clicked, only switches the fence off, and it stays
+    on the map. Held for 3 s, the aircraft forgets its points as well.
+
+And from the check of 2026-12-28 (see test_deep_check.py), 15 in V2.5.4 too:
+
+14. A waypoint read from the aircraft and below home lost its minus when Apply
+    was pressed, with nothing typed.
+15. A second fence that failed, the answer to its clear lost: connected again,
+    the first was drawn as armed, and the aircraft had no points.
 """
 
 import os
@@ -122,7 +138,7 @@ function refreshFenceButtons() {}
 function trPx() { return [0, 0]; }
 var allWaypointLayers = [], sentLayers = [], waypointMarkers = [];
 var fenceMarkers = [], fencePoints = [], fenceShape = null, fenceLive = null;
-var fenceArmed = false, fenceNotSent = false;
+var fenceArmed = false, fenceNotSent = false, fenceInDoubt = false;
 var trFan = null, TR_HALF_ANGLE = 60;
 var TR_SCALE_MIN = 5, TR_SCALE_MAX = 2000, trScaleM = 120;
 function trRenderTerrainRadar() {}
@@ -133,6 +149,7 @@ NAMES = ("wpTypedAlt", "wpAltText", "wpFrameTag",
          "refreshActButton", "wpCanAct",
          "markMissionUnsent", "commitWaypoints", "uncommitWaypoints",
          "setFenceAccepted", "setFenceArmed", "setFenceFailed", "clearFence",
+         "takeFenceOff",
          "trBuildTerrainGeometry", "trApplyScale")
 TAGS = re.search(r"\nvar WP_FRAME_TAGS = .*?;", PAGE, re.S).group()
 engine = QJSEngine()
@@ -309,7 +326,7 @@ note("accepted and on: armed, as before",
 js("setFenceArmed(false);")
 note("off: waiting, as before", js("fenceLive.tip").startswith("SENDING"))
 for on in ("true", "false"):
-    js("clearFence(); fenceShape = L.polygon(); setFenceFailed('no reply');")
+    js("clearFence(); takeFenceOff(); fenceShape = L.polygon(); setFenceFailed('no reply');")
     js("setFenceArmed(%s);" % on)
     note("failed, and the aircraft's fence is %s: still NOT SENT"
          % ("on" if on == "true" else "off"),
@@ -317,11 +334,17 @@ for on in ("true", "false"):
          and js("fenceLive.style.color") == "#d32f2f", js("fenceLive.tip"))
 js("setFenceAccepted(%s); setFenceArmed(true);" % BOX)
 js("setFenceFailed('no reply', false); setFenceArmed(true);")
-note("one accepted before, and the aircraft may still have it: as before",
-     js("fenceLive.tip") == "Geofence armed - RTL on breach", js("fenceLive.tip"))
+note("one accepted before, and the aircraft may still have it: see 15",
+     js("fenceLive.tip") != "SENDING - waiting for the aircraft",
+     js("fenceLive.tip"))
 js("setFenceFailed('no reply', true); setFenceArmed(true);")
 note("but not once the aircraft had dropped it for the new one",
      js("fenceLive.tip") == "NOT SENT - no reply", js("fenceLive.tip"))
+js("clearFence(); takeFenceOff(); fenceShape = L.polygon();"
+   " setFenceFailed('no reply', true, true); setFenceArmed(true);")
+note("only its last answer missing: NOT CONFIRMED, and red as ever",
+     js("fenceLive.tip") == "NOT CONFIRMED - no reply"
+     and js("fenceLive.style.color") == "#d32f2f", js("fenceLive.tip"))
 js("setFenceAccepted(%s); setFenceArmed(true);" % BOX)
 note("sent again and accepted: armed",
      js("fenceLive.tip") == "Geofence armed - RTL on breach", js("fenceLive.tip"))
@@ -440,6 +463,227 @@ app_main.MainWindow.on_position(Window(), 40.66, 30.105, 12.0, 57.0)
 note("a real place goes there as before",
      ("update_position", 40.66, 30.105, 57.0) in told
      and not any(t[0] == "update_heading" for t in told))
+
+print("")
+print("12. what was read from the aircraft")
+js(r"""
+var gone = [], shapes = [], asked = [], replacedLayers = [], WP_CMD_BADGES = {};
+function shape(kind, at, style) {
+    var s = L.polygon();
+    s.kind = kind; s.at = at; s.made = style || {};
+    s.bindPopup = function (p) { s.popup = p; return s; };
+    shapes.push(s);
+    return s;
+}
+var plainPolygon = L.polygon;
+L.marker = function (at) { return shape('marker', at); };
+L.polyline = function (at) { return shape('line', at); };
+L.circle = function (at, style) { return shape('circle', at, style); };
+L.circleMarker = function (at, style) { return shape('point', at, style); };
+L.featureGroup = function (of) { var s = shape('group'); s.of = of; return s; };
+function waypointIcon() {}
+function wpFrameNote() { return ''; }
+function wpPopupHtml() { return 'EDIT'; }
+map.removeLayer = function (l) { gone.push(l); };
+bridge.planReadPressed = function (edited) { asked.push(edited); };
+var yellow = {_wpId: 1, _wpNum: 1, _wpAlt: null, _wpCmd: 'WAYPOINT'};
+var old = {_wpId: 2, _wpNum: 1, _wpAlt: 80, _wpSentAlt: 80, _wpSent: true,
+           _wpCmd: 'WAYPOINT', _wpSentCmd: 'WAYPOINT'};
+waypointMarkers = [yellow]; sentLayers = [old];
+allWaypointLayers = [yellow, old];
+""")
+for name in ("readPlanPressed", "showReadMission", "readWaypoint",
+             "wpOtherPopupHtml", "showReadFence", "setReadFenceState"):
+    engine.evaluate(function_source(name))
+labels = re.search(r"\nvar READ_FENCE_LABELS = .*?;", PAGE, re.S)
+engine.evaluate(labels.group() if labels else "")
+js("readPlanPressed(); old._wpAlt = 90; readPlanPressed();", optional=True)
+note("Read says whether the mission has changes not sent",
+     js("asked") == [False, True], js("asked"))
+js("showReadMission([[1000001, 2, 40.1, 30.1, 80, 'WAYPOINT', 'RELATIVE', true],"
+   " [1000002, 4, 40.2, 30.2, 100, 'LOITER_TURNS', 'RELATIVE', false]]);",
+   optional=True)
+note("the sent mission is replaced, and the yellow point stays",
+     js("gone.length == 1 && gone[0] === old && waypointMarkers.length == 1"
+        " && allWaypointLayers[0] === yellow"
+        " && allWaypointLayers.indexOf(old) < 0"))
+note("with the aircraft's own numbers, and one line through them",
+     js("sentLayers.map(function (l) { return l._wpNum || l.kind; })")
+     == [2, 4, "line"])
+note("a waypoint is edited as ever, and is not marked as changed",
+     js("sentLayers[0].popup() == 'EDIT' && !wpIsDirty(sentLayers[0])",
+        optional=True))
+note("a type not made here is only shown, by its name",
+     js("var html = sentLayers[1].popup(); html.indexOf('LOITER TURNS') > 0"
+        " && html.indexOf('Update sends it back unchanged') > 0"
+        " && html.indexOf('ACT') < 0", optional=True))
+js("gone = []; showReadMission([]);", optional=True)
+note("none aboard: none on the map but the yellow one",
+     js("gone.length == 3 && sentLayers.length == 0"
+        " && allWaypointLayers.length == 1"))
+js("setFenceAccepted(%s); var before = fenceLive; gone = [];"
+   " showReadFence([['in', %s, 0], ['out', [[40, 29]], 150],"
+   " ['return', [[40, 29]], 0]]);" % (BOX, BOX), optional=True)
+note("the fence: each of its shapes, and the one before it is gone",
+     js("gone[0] === before && fenceLive.of.length == 3"
+        " && fenceLive.of[1].kind == 'circle' && fenceLive.of[1].made.radius"
+        " == 150 && fenceLive.of[2].kind == 'point'", optional=True))
+for state, want in (("on", "Geofence ON"),
+                    ("off", "GEOFENCE OFF - stored on the aircraft"),
+                    ("ignored", "GEOFENCE NOT IN FORCE - FENCE_TYPE leaves it "
+                     "out"),
+                    ("reported", "GEOFENCE - the aircraft says a fence is ON "
+                     "(FENCE_ENABLE is 0)"),
+                    ("unknown", "GEOFENCE - no answer whether it is ON")):
+    js("setReadFenceState('%s');" % state, optional=True)
+    note("%s: %s" % (state, want), js("fenceLive.tip") == want
+         and js("fenceArmed") == (state == "on"), js("fenceLive.tip"))
+js("setFenceFailed('no reply', true);")
+note("a new one failed after it: said on it, as ever",
+     js("fenceLive.tip") == "NOT SENT - no reply")
+js("showReadFence([]);", optional=True)
+note("none aboard: none on the map", js("fenceLive === null"))
+
+print("")
+print("13. Clear of the geofence: clicked, and held")
+engine.evaluate(r"""
+var window = {on: {}, addEventListener: function (n, f) { window.on[n] = f; }};
+var ticking = {}, timers = 0, told = [], cleared = 0;
+function setInterval(f, ms) { ticking[++timers] = [f, ms]; return timers; }
+function clearInterval(n) { delete ticking[n]; }
+function pass(ms) {
+    for (var t = 50; t <= ms; t += 50) {
+        for (var n in ticking) { ticking[n][0](); }
+    }
+}
+bridge.fenceCleared = function () { told.push('off'); };
+bridge.fenceErased = function () { told.push('off, points too'); };
+map.removeLayer = function () { cleared++; };
+""")
+begin = PAGE.find("var FENCE_HOLD_TICKS")
+hold = PAGE[begin:PAGE.index("function clearFence(", begin)] if begin > 0 else ""
+engine.evaluate(hold)
+button = re.search(r'<button id="fence-clear".*?>Clear</button>', PAGE,
+                   re.S).group()
+
+
+def mouse(what, **event):
+    """The button's own handler for this, as it is in the page."""
+    handler = re.search(r'\son%s="([^"]*)"' % what, button)
+    event = dict({"button": 0, "detail": 1}, **event)
+    if handler:
+        js("(function (event) { %s })({button: %d, detail: %d})"
+           % (handler.group(1), event["button"], event["detail"]))
+
+
+def pressed(ms, *ends, **event):
+    """What the aircraft is told after a press of this long."""
+    js("told = []; ticking = {}; fenceLive = L.polygon(); cleared = 0;"
+       " fenceShape = L.polygon(); fencePoints = [1, 2, 3];")
+    mouse("pointerdown", **event)
+    js("pass(%d);" % ms)
+    during = js("told.slice()")
+    for end in ends:
+        mouse(end, **event)
+    js("pass(5000);")
+    return during, js("told")
+
+
+OFF, ERASE = ["off"], ["off, points too"]
+got = pressed(100, "pointerup", "click")
+note("clicked: off, when let go", got == ([], OFF), got)
+note("what was being drawn is gone, the aircraft's fence is not",
+     js("cleared == 1 && fenceShape === null && fencePoints.length == 0"
+        " && fenceLive !== null"))
+js("takeFenceOff();", optional=True)
+note("until Python says that it is not aboard",
+     js("cleared == 2 && fenceLive === null"))
+got = pressed(2900, "pointerup", "click")
+note("let go before 3 s: a click, no more", got == ([], OFF), got)
+got = pressed(3000, "pointerup", "click")
+note("held for 3 s: the points too, once, and no click after it",
+     got == (ERASE, ERASE), got)
+note("the fence is off the map as well",
+     js("cleared == 2 && fenceLive === null && fenceShape === null"))
+got = pressed(100, "pointerup", "click")
+note("the next click is a click", got == ([], OFF), got)
+got = pressed(3000, "pointerleave", "pointerup")
+note("held, and let go beside the button: once", got == (ERASE, ERASE), got)
+mouse("click", detail=0)
+note("then one from the keyboard: a click", js("told") == ERASE + OFF,
+     js("told"))
+got = pressed(2000, "pointerleave", "pointerup")
+note("slid off the button before that: nothing", got == ([], []), got)
+got = pressed(2000, "pointercancel")
+note("taken away: nothing", got == ([], []), got)
+js("told = []; ticking = {};")
+mouse("pointerdown")
+js("pass(2000); window.on.blur && window.on.blur(); pass(5000);")
+note("another window in front: nothing", js("told") == [], js("told"))
+got = pressed(5000, "pointerup", button=2)
+note("the right button: nothing", got == ([], []), got)
+js("told = []; ticking = {}; fenceHoldDone = false;")
+mouse("pointerdown")
+mouse("pointerup")
+mouse("pointerdown")
+js("pass(2900);")
+note("pressed again: counted from the start", js("told") == [], js("told"))
+filled = js("document.getElementById('fence-clear').style.background")
+mouse("pointerup")
+plain = js("document.getElementById('fence-clear').style.background")
+note("the button fills up, and is as before when it is let go",
+     "96.6" in str(filled) and "background: %s;" % plain in button,
+     (filled, plain))
+
+print("")
+print("14. a waypoint that was read, below home")
+js("map = {removeLayer: function () {}, closePopup: function () {}};"
+   " wp = {_wpId: 7, _wpCmd: 'LAND', _wpAlt: -40}; allWaypointLayers = [wp];")
+js("document.getElementById('wp-cmd-input').value = 'LAND';")
+
+
+def applied(own, text):
+    js("altsTold = []; bridge.waypointAltChanged = function (id, v)"
+       " { altsTold.push([id, v]); }; bridge.waypointCmdChanged ="
+       " function () {}; wp._wpAlt = %s;"
+       " document.getElementById('wp-alt-input').value = '%s';"
+       " applyWaypoint(7);" % (own, text))
+    return js("altsTold.length ? altsTold[0][1] : null"), js("wp._wpAlt")
+
+
+for own, text, want in ((-40, "-40", -40), (-40.55, "-40.55", -40.55),
+                        (-40, "-45,5", -45.5), (-40, "30", 30)):
+    got = applied(own, text)
+    note("%g m, and %s in the box: %g m" % (own, text, want),
+         got == (want, want), got)
+for own, text, want in ((80, "-20", 20), ("null", "-20", 20)):
+    got = applied(own, text)
+    note("one of %s m, -20 typed: %g m, as before" % (own, want),
+         got == (want, want), got)
+
+print("")
+print("15. a fence that failed over one the aircraft had")
+DOUBT = "NOT CONFIRMED - a geofence is ON, press Read to see it"
+js("setFenceAccepted(%s); setFenceArmed(true);" % BOX)
+js("setFenceFailed('no reply', false, false);")
+note("failed: said so, as before", js("fenceLive.tip") == "NOT SENT - no reply",
+     js("fenceLive.tip"))
+js("setFenceArmed(true);")
+note("a fence is on: not claimed to be this one, and still red",
+     js("fenceLive.tip") == DOUBT
+     and js("fenceLive.style.color") == "#d32f2f", js("fenceLive.tip"))
+js("setFenceFailed('no reply', false, false); setFenceArmed(false);")
+note("a fence is off: it goes on saying that it failed",
+     js("fenceLive.tip") == "NOT SENT - no reply", js("fenceLive.tip"))
+js("setFenceAccepted(%s); setFenceArmed(true);" % BOX)
+note("one accepted after that: armed",
+     js("fenceLive.tip") == "Geofence armed - RTL on breach",
+     js("fenceLive.tip"))
+js("setFenceFailed('no reply', false); takeFenceOff();"
+   " setFenceAccepted(%s); setFenceArmed(true);" % BOX)
+note("nor is there a doubt left after Clear",
+     js("fenceLive.tip") == "Geofence armed - RTL on breach",
+     js("fenceLive.tip"))
 
 print("")
 if fails:

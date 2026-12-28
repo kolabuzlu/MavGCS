@@ -111,7 +111,10 @@ def upload(waypoints, default_alt=30.0):
     link._home_lat, link._home_lon = 40.0, 29.0
     import threading
     link._send_lock = threading.Lock()
+    link._wp_wanted = None
+    link._heard_armed = False
     link._was_armed = False
+    link._vehicle_mode = None
     said = []
     link.command_feedback = type("Sig", (), {"emit": lambda _s, t: said.append(t)})()
 
