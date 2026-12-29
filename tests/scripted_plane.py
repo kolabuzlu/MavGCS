@@ -258,6 +258,10 @@ class Plane:
                     result = M.MAV_RESULT_FAILED
             elif msg.command == M.MAV_CMD_REQUEST_MESSAGE:
                 self.goal_asked += 1
+                # As long as the fastest radio. Up to Python 3.12 the clock of
+                # Windows goes in steps of 16 ms, and an answer in the same
+                # one is not known to be one to this question.
+                time.sleep(0.02)
                 self.say_goal()
             self.say(M.MAVLink_command_ack_message(msg.command, result))
 
