@@ -212,6 +212,7 @@ for what, restart, lost in (("Start", True, 0), ("Start", True, 1),
     plane.armed = False
     link = connect(plane)
     send(plane)
+    spin(2.0, lambda: places(plane))    # said uploaded first, begun after
     plane.place = 4
     plane.report(mode=AUTO)
 
