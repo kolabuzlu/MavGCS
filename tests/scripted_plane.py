@@ -20,6 +20,11 @@ and checked against ArduPlane SITL, 2026-12-26:
   `receiving`: the uploads of the other checks are not timed.)
 - An item is given back in the frames that are not _INT, a landing with a 1
   in its last parameter, and item 0 of a mission is home.
+- A waypoint is read once, as the aircraft sets out for it: on entering AUTO,
+  on MISSION_SET_CURRENT, and on passing the one before (`set_out`). Where it
+  flies to since then, and how high, is what POSITION_TARGET_GLOBAL_INT says,
+  sent when asked for with MAV_CMD_REQUEST_MESSAGE; Change Altitude changes
+  that height and nothing else.
 - FENCE_TYPE is read into what is enforced only when FENCE_ENABLE changes
   (AC_Fence::update). MAV_CMD_DO_FENCE_ENABLE adds the types it names, or
   takes them away, and FENCE_ENABLE stays as it is.
@@ -53,6 +58,9 @@ class Plane:
         self.lose_writes = {}       # name -> how many writes never arrive
         self.lose_items = {}        # seq -> how many times it never arrives
         self.lose_next = {}         # message type -> the same, for the rest
+        self.lose_said = {}         # the same for what it says itself
+        self.goal = None            # (lat, lon, m AMSL) it is flying to
+        self.goal_asked = 0         # how often it was asked for that
         self.mode = LOITER
         self.armed = True
         self.items = {0: [], 1: []}     # mission type -> the list held
@@ -97,6 +105,9 @@ class Plane:
 
     # ---- the wire ------------------------------------------------------
     def say(self, msg):
+        if self.lose_said.get(msg.get_type(), 0) > 0:
+            self.lose_said[msg.get_type()] -= 1
+            return
         for got in self._back.parse_buffer(msg.pack(self._mouth)) or []:
             with self._ready:
                 self._queue.append(got)
@@ -124,8 +135,26 @@ class Plane:
         pass
 
     # ---- the aircraft -----------------------------------------------------
+    def set_out(self, seq):
+        """On to this waypoint, as the mission has it now."""
+        self.place = seq
+        if 0 < seq < len(self.items[0]):
+            item = self.items[0][seq]
+            lat, lon, alt = (item[3:] if isinstance(item, tuple)
+                             else (item.x / 1e7, item.y / 1e7, item.z))
+            self.goal = (lat, lon, self.HOME[2] + alt)
+
+    def say_goal(self):
+        if self.goal is not None:
+            self.say(M.MAVLink_position_target_global_int_message(
+                1000, 0, 0xFFF8, int(round(self.goal[0] * 1e7)),
+                int(round(self.goal[1] * 1e7)), self.goal[2],
+                0, 0, 0, 0, 0, 0, 0, 0))
+
     def report(self, mode=None, armed=None):
         if mode is not None:
+            if mode == AUTO and self.mode != AUTO:
+                self.set_out(self.place or 1)
             self.mode = mode
         if armed is not None:
             self.armed = armed
@@ -197,6 +226,8 @@ class Plane:
             self.coming = [msg.mission_type, msg.count, []]
             self._ask(0)
         elif t in ("MISSION_ITEM", "MISSION_ITEM_INT") and msg.current == 3:
+            if self.goal is not None:
+                self.goal = self.goal[:2] + (self.HOME[2] + msg.z,)
             self._ack(M.MAV_MISSION_ACCEPTED, 0)
         elif t == "MISSION_ITEM_INT" and self.coming is not None:
             kind, count, got = self.coming
@@ -210,7 +241,7 @@ class Plane:
                 self._ack(M.MAV_MISSION_ACCEPTED, kind)
         elif t == "MISSION_SET_CURRENT":
             if msg.seq < len(self.items[0]):
-                self.place = msg.seq
+                self.set_out(msg.seq)
             self.say(M.MAVLink_mission_current_message(self.place))
         elif t == "COMMAND_LONG":
             result = M.MAV_RESULT_ACCEPTED
@@ -225,6 +256,9 @@ class Plane:
                     self.enforced |= there & named
                 else:
                     result = M.MAV_RESULT_FAILED
+            elif msg.command == M.MAV_CMD_REQUEST_MESSAGE:
+                self.goal_asked += 1
+                self.say_goal()
             self.say(M.MAVLink_command_ack_message(msg.command, result))
 
     HOME = (40.66, 30.105, 1116.09)

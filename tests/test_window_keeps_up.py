@@ -144,7 +144,12 @@ w._flight_stats = stats = app_main.FlightStats()
 armed(True)
 page.clear()
 w.on_position(0.0, 0.0, 35.0, 90.0)
-w.on_ground_track(-1.0, 0.0)
+# What ArduPlane 4.7.3 sent before its first fix: a second and eight
+# minutes after its start, and after ten minutes of flying without GPS.
+for lat, lon in ((8e-7, 9e-7), (0.00152, 0.00209), (0.0346, 0.1371)):
+    w.on_position(lat, lon, 35.0, 90.0)
+    w.on_ground_track(-1.0, 0.0)
+note("nor is any of it called its place", w._last_lat is None, w._last_lat)
 note("the aircraft is not drawn", not drawn("updatePosition"),
      drawn("updatePosition"))
 note("its height is shown all the same",
@@ -155,10 +160,15 @@ note("then it is, and the flight is as long as it was",
      len(drawn("updatePosition")) == 2 and 100 < stats.distance_m < 120
      and len(stats.track) == 2, "%.0f m" % stats.distance_m)
 w.on_position(0.0, 0.0, 38.0, 90.0)
+w.on_position(0.00009, 0.00012, 38.0, 90.0)
 note("lost again: the last one is kept",
      (w._last_lat, w._last_lon) == (40.001, 29.0), (w._last_lat, w._last_lon))
 stats.on_position(40.0011, 0.0, 38.0)
 note("on the meridian itself is a place", len(stats.track) == 3)
+for where in ((51.478, 0.0), (5.55, -0.2), (0.31, 32.58), (0.0, 6.52)):
+    stats.on_position(*where, 38.0)
+note("and so are Greenwich, Accra, Kampala and the equator",
+     len(stats.track) == 7, len(stats.track))
 armed(False)
 
 print("")

@@ -395,4 +395,10 @@ w.link = None
 print("")
 print("FAILED: " + ", ".join(fails) if fails else "all passed")
 sys.stdout.flush()
+if sys.platform == "win32":
+    # As in test_waypoint_drag: os._exit has Windows unload the browser in the
+    # window as it runs, and now and then that was a crash after "all passed".
+    import ctypes
+    ctypes.windll.kernel32.TerminateProcess(
+        ctypes.c_void_p(-1), 1 if fails else 0)
 os._exit(1 if fails else 0)

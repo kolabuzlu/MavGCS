@@ -133,6 +133,7 @@ var googleHybrid = tiles('P/t/google/{z}/{x}/{y}'),
     esriHybridLabels = tiles('P/t/esriref/{z}/{x}/{y}'),
     openTopo = tiles('P/t/opentopo/{z}/{x}/{y}');
 var wpDefaultAlt = null, waypointMarkers = [], sentLayers = [];
+var wpHeld = false;
 var targetMarker = null;
 var trFan = null, TR_HALF_ANGLE = 1, TR_SIZE = 200, TR_APEX_Y = 190, TR_R = 180;
 var trScaleM = 120, trPredictive = false, trAltMsl = 1000, trSpeed = 0;
@@ -146,6 +147,7 @@ VARIABLES = ("WP_FRAME_TAGS", "WP_CMD_BADGES", "WP_DRAFT", "WP_NO_TERRAIN",
              "apBehind", "apAhead", "apAmsl", "apSlope", "apHistory",
              "apMoved")
 FUNCTIONS = ("wpAltText", "wpAglText", "wpLandsTooHigh", "wpFrameTag", "wpIsDirty",
+             "wpIsMoved",
              "waypointIcon", "refreshWpIcon", "refreshWaypointIcons",
              "setVehicleLacksTerrain", "noteMissionSending",
              "markMissionSent", "commitWaypoints", "uncommitWaypoints",

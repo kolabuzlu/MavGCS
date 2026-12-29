@@ -618,6 +618,9 @@ connect(second)
 asked_ground.clear()
 for _ in range(3):
     position(second, 0.0, 0.0, alt=0.0)
+# Counting on from there, as it does until its first fix.
+position(second, 0.0000022, 0.0000025, alt=0.0)
+position(second, 0.00152, 0.00209, alt=0.0)
 spin(0.5)
 note("the next one, no position yet: not the ground of the one before",
      not asked_ground, asked_ground[:1])
@@ -629,6 +632,20 @@ note("its first position: its own ground, and its own place",
           and w._last_fix.get("speed") == 10.0)
      and abs(asked_ground[0][0] - 41.0) < 1e-6
      and abs(w._last_fix["lat"] - 41.0) < 1e-6)
+far = []
+w.link.home_distance_update.connect(far.append,
+                                    Qt.ConnectionType.DirectConnection)
+w.link._home_lat, w.link._home_lon = 41.0, 30.01
+position(second, 41.0, 30.0)
+spin(3.0, lambda: far)
+note("home is as far as it is", len(far) == 1 and 800 < far[0] < 880, far)
+position(second, 0.0000022, 0.0000025, alt=0.0)     # started again
+position(second, 41.0, 30.0)
+spin(3.0, lambda: len(far) > 1)
+spin(0.3)
+note("and not thousands of km while it has no place",
+     len(far) == 2 and max(far) < 880, far)
+w.telemetry.set_value("dist_home", "--")
 
 print("")
 print("13. another ground station, heard by way of the aircraft")

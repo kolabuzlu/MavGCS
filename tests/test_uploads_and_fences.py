@@ -1376,6 +1376,8 @@ for restart, words in ((True, "Try Start Mission again."),
         it.plane._ack = lambda *a: answers.append(a) or (
             len(answers) == 1 and ack(*a))
         it.link.upload_and_start_mission(ROUTE, 100.0, restart=restart)
+        it.link._upload_rounds = 0      # it was all sent again before this:
+        #                                 see test_upload_repeats.py
         it.wait(lambda: len(it.plane.items[0]) == 7)
         it.plane.say(M.MAVLink_mission_request_message(255, 190, 6, 0))
         it.wait(lambda: len([m for m in it.plane.sent("MISSION_ITEM_INT")

@@ -44,9 +44,11 @@ def no_network(*_a, **_k):
 
 urllib.request.urlopen = no_network
 
-from PySide6.QtCore import QEventLoop
+from PySide6.QtCore import QEventLoop, Qt
 from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QApplication, QLineEdit, QMessageBox, QPushButton)
 
 import app_paths
 import fpv_view
@@ -484,6 +486,32 @@ note("and it too, once the typing is over", cell("ARMING_CHECK") == "94"
                                                box._edits))
 changed("NOT_THERE", 1.0)
 note("and one it does not hold is not added", "NOT_THERE" not in w._params)
+
+# Enter in the filter pressed Refresh, and what was typed but not written yet
+# was gone with it.
+reads = []
+box.refresh_requested.connect(lambda: reads.append(1))
+box.table.item(box._row_for("TRIM_THROTTLE"), 1).setText("52")
+box.show()
+spin(0.1)
+for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+    box.filter_edit.setFocus()
+    QTest.keyClicks(box.filter_edit, "W")
+    QTest.keyClick(box.filter_edit, key)
+    box.table.setFocus()
+    QTest.keyClick(box.table, key)
+spin(0.1)
+note("Enter in the filter or on the list presses nothing, and the edits stay",
+     not reads and box.isVisible()
+     and box._edits.get("TRIM_THROTTLE") == 52.0, (reads, box._edits))
+refresh = [b for b in box.findChildren(QPushButton)
+           if b.text() == "Refresh"][0]
+refresh.setFocus()
+QTest.keyClick(refresh, Qt.Key.Key_Return)
+note("on a button it presses that one, as ever", reads == [1], reads)
+QTest.keyClick(box.filter_edit, Qt.Key.Key_Escape)
+spin(0.1)
+note("and Escape closes the window, as ever", not box.isVisible())
 w._params, w._params_dialog = {}, None
 
 print("")
@@ -630,4 +658,10 @@ spin(0.2)
 print("")
 print("FAILED: " + ", ".join(fails) if fails else "all passed")
 sys.stdout.flush()
+if sys.platform == "win32":
+    # As in test_waypoint_drag: os._exit has Windows unload the browser in the
+    # window as it runs, and now and then that was a crash after "all passed".
+    import ctypes
+    ctypes.windll.kernel32.TerminateProcess(
+        ctypes.c_void_p(-1), 1 if fails else 0)
 os._exit(1 if fails else 0)

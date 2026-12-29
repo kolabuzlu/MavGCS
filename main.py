@@ -344,7 +344,8 @@ from PySide6.QtWidgets import (
 )
 
 from pymavlink import mavutil     # for the SYS_STATUS sensor bit names
-from mavlink_link import MavlinkLink, PLANE_MODES, same_param_value
+from mavlink_link import (MavlinkLink, PLANE_MODES, no_position,
+                          same_param_value)
 import multilink
 from artificial_horizon import ArtificialHorizon
 from map_view import MapView
@@ -957,17 +958,6 @@ class ReturnHomeEstimator:
             self._state = raw
             self._pending = None
         return self._state
-
-
-def no_position(lat, lon):
-    """Whether a reported position is no position at all.
-
-    Until it has its first one ArduPilot sends latitude 0, longitude 0 -
-    exactly - with an altitude and a heading that are real. Taken for a
-    place, it is a spot in the Atlantic: thousands of kilometres flown, the
-    map gone from the field, and the last real position forgotten.
-    """
-    return lat == 0 and lon == 0
 
 
 class FlightStats:
@@ -2321,6 +2311,18 @@ class ParametersDialog(QDialog):
         # True while the table is being filled, so filling it does not
         # look like editing.
         self._loading = False
+
+    def keyPressEvent(self, event):
+        """Enter ends what is being typed, and presses no button.
+
+        A dialog gives it to its first button, and that is Refresh: the edits
+        not written yet were gone with a filter typed and Enter. On a button
+        of its own it presses that one, as ever.
+        """
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and not isinstance(self.focusWidget(), QPushButton)):
+            return
+        super().keyPressEvent(event)
 
     def set_progress(self, got, total, percent=False):
         if percent:
@@ -5430,6 +5432,7 @@ class MainWindow(QMainWindow):
         self.map_view.waypoint_alt_changed.connect(self.on_waypoint_alt_changed)
         self.map_view.waypoint_cmd_changed.connect(self.on_waypoint_cmd_changed)
         self.map_view.waypoint_act.connect(self.on_waypoint_act)
+        self.map_view.waypoint_moved.connect(self.on_waypoint_moved)
         self.map_view.fence_requested.connect(self.on_fence_requested)
         self.map_view.home_moved.connect(self.on_home_moved)
         self.map_view.fence_cleared.connect(self.on_fence_cleared)
@@ -7225,7 +7228,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.No) != QMessageBox.Yes or link is not self.link):
             return
         if link.read_plan():
-            self._read_over = [dict(wp) for wp in self._sent_mission]
+            self._read_over = self._sent_as_drawn()
+
+    def _sent_as_drawn(self):
+        """The sent mission, without the notes kept of where the aircraft has
+        each point: its accepting an upload is no change made here."""
+        return [{key: value for key, value in wp.items()
+                 if key not in ("sent_to", "aboard_at")}
+                for wp in self._sent_mission]
 
     def on_plan_read(self, read):
         """The mission and the fence aboard, whole: they take the place of
@@ -7240,7 +7250,7 @@ class MainWindow(QMainWindow):
         link = self.link
         if link is None:
             return
-        if [dict(wp) for wp in self._sent_mission] != self._read_over:
+        if self._sent_as_drawn() != self._read_over:
             self.on_command_feedback(
                 "The mission on the map was changed during the read - press "
                 "Read again")
@@ -7292,9 +7302,11 @@ class MainWindow(QMainWindow):
                  wp.get("frame", "RELATIVE"))
         read = wp.get("read")
         if read is not None:
-            # All that can be new is the height, and the type: its settings
-            # are for the type it was.
+            # All that can be new is the place, the height, and the type: its
+            # settings are for the type it was.
             command, frame, params, x, y, z = read["raw"]
+            if point[:2] != (read["lat"], read["lon"]):
+                x, y = int(wp["lat"] * 1e7), int(wp["lon"] * 1e7)
             if wp["alt"] != read["alt"]:
                 z = float(wp["alt"])
             if point[3] != read["cmd"]:
@@ -7917,6 +7929,33 @@ class MainWindow(QMainWindow):
         self._recheck_waypoint_terrain()
         self._recheck_fence_containment()
 
+    def on_waypoint_moved(self, wp_id, lat, lon):
+        """A waypoint held and dragged to another place on the map.
+
+        Like the height, it changes what is drawn or was sent, and nothing on
+        the aircraft: Update takes it there.
+        """
+        for batch in (self._waypoint_queue, self._sent_mission):
+            for index, wp in enumerate(batch):
+                if wp["id"] != int(wp_id):
+                    continue
+                sent = batch is self._sent_mission
+                if sent:
+                    # Where the aircraft has it: see on_update_mission.
+                    wp.setdefault("aboard_at", (wp["lat"], wp["lon"]))
+                wp["lat"], wp["lon"] = lat, lon
+                self.on_command_feedback(
+                    "Waypoint %d moved" % (self._aboard_as(index) if sent
+                                           else index + 1)
+                    + (" - press Update to send it" if sent else ""))
+                self._recheck_waypoint_terrain()
+                # The map took down what it said of this one as it was picked
+                # up. Put back where it was, or without a height yet, that is
+                # a request already answered - and it is to be said again.
+                self.wp_terrain_worker.again()
+                self._recheck_fence_containment()
+                return
+
     def on_clear_pressed(self):
         """The Clear button, clicked: the map only.
 
@@ -8055,6 +8094,7 @@ class MainWindow(QMainWindow):
                               self._mission_link)
         self._mission_link = weakref.ref(link)
         self._sent_mission = list(self._waypoint_queue)
+        self._note_sent_to()
         self._start_undo = (self._mission_default_alt,
                             [(was, dict(wp)) for was, wp
                              in zip(drawn, self._waypoint_queue)])
@@ -8084,6 +8124,13 @@ class MainWindow(QMainWindow):
         than by pressing send, so a failed upload stays flagged."""
         self._start_undo = self._start_before = None
         self._mission_unconfirmed = False
+        for wp in self._sent_mission:
+            # One dragged on since it was sent is not where the map has it.
+            sent_to = wp.pop("sent_to", None)
+            if sent_to == (wp["lat"], wp["lon"]):
+                wp.pop("aboard_at", None)
+            elif sent_to is not None:
+                wp["aboard_at"] = sent_to
         self.map_view.mark_mission_sent()
 
     def on_mission_start_failed(self):
@@ -8114,9 +8161,13 @@ class MainWindow(QMainWindow):
             return
         self._mission_default_alt, points = undo
         for wp, (was, filled) in zip(self._sent_mission, points):
+            place = {"lat": wp["lat"], "lon": wp["lon"]}    # dragged since
             if all(wp.get(key) == filled.get(key) for key in ("alt", "cmd")):
                 wp.clear()
                 wp.update(was)
+            wp.update(place)
+            wp.pop("aboard_at", None)
+            wp.pop("sent_to", None)
         self._waypoint_queue, self._sent_mission = self._sent_mission, []
         self._mission_unconfirmed = False
         kept = bool(before and before[0] and self.link is not None
@@ -8134,8 +8185,9 @@ class MainWindow(QMainWindow):
 
     def on_update_mission(self):
         """Re-send the mission that is already on the vehicle, with whatever
-        altitudes have been edited since. Deliberately does NOT restart it -
-        the aircraft carries on from the leg it is flying."""
+        altitudes have been edited since, and waypoints moved. Deliberately
+        does NOT restart it - the aircraft carries on from the leg it is
+        flying. Only if the end of that leg was moved it turns there."""
         if not self._sent_mission:
             return
         link = self._require_link()
@@ -8157,14 +8209,28 @@ class MainWindow(QMainWindow):
             ) != QMessageBox.Yes or link is not self.link:
                 return
         default = self._mission_default_alt if self._mission_default_alt else self._last_alt
+        items, moved = [], {}
+        for wp in self._sent_mission:
+            was_at = wp.get("aboard_at")
+            if was_at is not None and was_at != (wp["lat"], wp["lon"]):
+                # By the aircraft's number for it: item 0 is home.
+                moved[len(items) + len(wp.get("before", ())) + 1] = was_at
+            items += self._to_send(wp)
         if link.upload_and_start_mission(
-            [item for w in self._sent_mission for item in self._to_send(w)],
+            items,
             default,
             restart=False,
+            moved=moved,
         ):
+            self._note_sent_to()
             self._mission_link = weakref.ref(link)
             self._mission_unconfirmed = True
             self.map_view.note_mission_sending(self._sent_mission, default)
+
+    def _note_sent_to(self):
+        """Where each waypoint was as the mission left for the aircraft."""
+        for wp in self._sent_mission:
+            wp["sent_to"] = (wp["lat"], wp["lon"])
 
     @staticmethod
     def _split_connection_string(connection_string):

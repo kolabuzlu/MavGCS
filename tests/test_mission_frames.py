@@ -112,6 +112,7 @@ def upload(waypoints, default_alt=30.0):
     import threading
     link._send_lock = threading.Lock()
     link._wp_wanted = None
+    link._mode_wanted = link._auto_due = None
     link._heard_armed = False
     link._was_armed = False
     link._vehicle_mode = None
@@ -368,6 +369,7 @@ class Recorder:
     _mission_end = "RTL"
     _mission_default_alt = None
     MISSION_FRAME_NAMES = app_main.MainWindow.MISSION_FRAME_NAMES
+    _note_sent_to = app_main.MainWindow._note_sent_to
 
     def __init__(self, queue):
         self._waypoint_queue = queue

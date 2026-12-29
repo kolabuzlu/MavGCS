@@ -99,7 +99,8 @@ class Window(app_main.MainWindow):
             _read_ids=itertools.count(1000001),
             _last_fence_warning=([], []), _home_alt_amsl=1116.0)
         d["wp_terrain_worker"] = type("W", (), {
-            "check": lambda self, *a: None})()
+            "check": lambda self, *a: None,
+            "again": lambda self: None})()
         d["waypoint_panel"] = type("P", (), {
             "set_can_update": lambda self, on: d["updates"].append(on),
             "set_count": lambda self, n: None})()
@@ -589,6 +590,35 @@ with Aboard(PLAIN, corners(BOX)) as it:
     w.on_plan_read(it.reads[0])
     note("read, and then a fence sent: the old one is not put on the map",
          not w.map_view.told and w._read_fence is None)
+for dragged in (False, True):
+    with Aboard(PLAIN, corners(BOX)) as it:
+        w = it.window
+        it.read()
+        w.on_waypoint_moved(w._sent_mission[0]["id"], 40.75, 29.25)
+        question = app_main.QMessageBox.question
+        app_main.QMessageBox.question = lambda *a: app_main.QMessageBox.Yes
+        it.reads.clear()
+        w.said.clear()
+        w.map_view.told.clear()
+        it.plane.stop_asking_at = 2
+        w.on_update_mission()
+        w.on_read_pressed(False)
+        app_main.QMessageBox.question = question
+        it.wait(lambda: it.plane.coming and len(it.plane.coming[2]) == 2)
+        on_its_way = it.link._mission_state is not None
+        it.plane.carry_on()
+        if dragged:
+            it.wait(lambda: "UPLOADED" in w.said)
+            w.on_waypoint_moved(w._sent_mission[0]["id"], 40.76, 29.26)
+        it.wait(lambda: it.reads)
+        w.on_plan_read(it.reads[0])
+        changed = any("was changed during the read" in s for s in w.said)
+        shown = w.map_view.last("show_read_mission") is not None
+        note("pressed with an Update still on its way, %s" % (
+            "and a point dragged after it: not lost, and said" if dragged
+            else "that is accepted then: read, and shown"),
+            on_its_way and "UPLOADED" in w.said and changed == dragged
+            and shown != dragged, (on_its_way, w.said[-2:]))
 with Aboard(PLAIN, corners(BOX)) as it:
     w = it.window
     w._sent_mission = [{"id": 3, "lat": 1.0, "lon": 2.0, "alt": 5.0}]

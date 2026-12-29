@@ -492,6 +492,10 @@ LEAFLET_HTML = """
     text-shadow: 0 0 3px #000, 0 0 3px #000, 0 0 3px #000;
     pointer-events: none;
   }
+  .waypoint-icon.wp-held > div:last-child {
+    box-shadow: 0 0 0 6px rgba(255,255,255,0.55) !important;
+  }
+  .wp-holding, .wp-holding .leaflet-interactive { cursor: grabbing !important; }
   .waypoint-icon .wp-agl-label {
     position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%);
     white-space: nowrap; font-family: sans-serif; font-size: 9px;
@@ -1122,17 +1126,28 @@ function wpAglText(m) {
     return Math.round(m._clearance) + 'm agl';
 }
 
-// An altitude edited since the vehicle last accepted this mission. Until
-// Update is pressed the aircraft will still fly the old figure, so the map
-// must not show the new one as though it were live.
+// An altitude edited since the vehicle last accepted this mission, or the
+// point dragged elsewhere. Until Update is pressed the aircraft will still
+// fly the old figure, so the map must not show the new one as though it
+// were live.
 function wpIsDirty(m) {
     return !!m._wpSent
         && m._wpSentAlt !== undefined
         && (m._wpAlt !== m._wpSentAlt
-            || (m._wpCmd || 'WAYPOINT') !== m._wpSentCmd);
+            || (m._wpCmd || 'WAYPOINT') !== m._wpSentCmd
+            || wpIsMoved(m));
 }
 
-// What has just left for the vehicle, [[id, altitude, type], ...].
+// Not where the aircraft has it. The place goes through Python and back:
+// a hundredth of a millimetre is none.
+function wpIsMoved(m) {
+    if (!m._wpSentAt) { return false; }
+    var at = m.getLatLng();
+    return Math.abs(at.lat - m._wpSentAt[0]) > 1e-10
+        || Math.abs(at.lng - m._wpSentAt[1]) > 1e-10;
+}
+
+// What has just left for the vehicle, [[id, altitude, type, [lat, lon]], ...].
 // Kept apart from what the markers say, which can be edited again before
 // the vehicle has answered.
 function noteMissionSending(sent) {
@@ -1143,6 +1158,7 @@ function noteMissionSending(sent) {
         if (m && m._wpId && byId[m._wpId] !== undefined) {
             m._wpSendingAlt = byId[m._wpId][1];
             m._wpSendingCmd = byId[m._wpId][2];
+            m._wpSendingAt = byId[m._wpId][3];
         }
     }
 }
@@ -1160,6 +1176,7 @@ function markMissionSent() {
                 ? m._wpSendingAlt : m._wpAlt;
             m._wpSentCmd = (m._wpSendingCmd !== undefined)
                 ? m._wpSendingCmd : (m._wpCmd || 'WAYPOINT');
+            if (m._wpSendingAt) { m._wpSentAt = m._wpSendingAt; }
         }
     }
     refreshWaypointIcons();
@@ -1261,12 +1278,13 @@ function setLegClearances(legs) {
         var fromId = legs[k][0], toId = legs[k][1], worst = legs[k][2];
         if (worst > 0) { continue; }
         var a = byId[fromId], b = byId[toId];
-        if (!a || !b) { continue; }
+        if (!a || !b || underTheHand(a) || underTheHand(b)) { continue; }
         var line = L.polyline([a.getLatLng(), b.getLatLng()],
                               {color: '#d32f2f', weight: 4, opacity: 0.85})
                     .addTo(map);
         line.bindTooltip(Math.round(worst) + 'm agl at its worst',
                          {sticky: true});
+        line._wpEnds = [a, b];
         legWarningLayers.push(line);
     }
 }
@@ -1277,7 +1295,8 @@ function setWaypointClearances(pairs) {
     for (var j = 0; j < allWaypointLayers.length; j++) {
         var m = allWaypointLayers[j];
         if (!m || !m._wpId) { continue; }
-        if (Object.prototype.hasOwnProperty.call(byId, m._wpId)) {
+        if (Object.prototype.hasOwnProperty.call(byId, m._wpId)
+                && !underTheHand(m)) {
             m._clearance = byId[m._wpId];
             m._belowTerrain = m._clearance <= 0;
         } else {
@@ -1896,6 +1915,7 @@ function refreshWpIcon(m) {
     m.setIcon(waypointIcon(m._wpNum, !!m._wpSent, wpAltText(m), wpIsDirty(m),
                            !!m._belowTerrain, wpAglText(m), !!m._outsideFence,
                            m._wpCmd, !!m._wpActive));
+    if (wpHeld && wpPress.m === m) { showWaypointHeld(m, true); }
 }
 
 function waypointIcon(number, sent, altText, dirty, belowTerrain, aglText,
@@ -2512,7 +2532,7 @@ function _animateMarker(now) {
             }
         }
 
-        if (followDrone && haveCentered) {
+        if (followDrone && haveCentered && !wpHeld) {
             // Skip sub-pixel pans. panTo() repositions the whole tile layer
             // and every marker on the map, and its cost scales with the
             // viewport - which got much bigger once the app started opening
@@ -2852,6 +2872,7 @@ function readWaypoint(p) {
     m._wpNum = p[1];
     m._wpAlt = m._wpSentAlt = p[4];
     m._wpCmd = m._wpSentCmd = p[5];
+    m._wpSentAt = [p[2], p[3]];
     m._wpFrame = p[6];
     m._wpSent = true;
     if (p[5] !== 'WAYPOINT' && !WP_CMD_BADGES[p[5]]) {
@@ -2861,6 +2882,7 @@ function readWaypoint(p) {
     m.bindPopup(function () {
         return p[7] ? wpPopupHtml(m) : wpOtherPopupHtml(m);
     });
+    if (p[7]) { wireWaypointDrag(m); }
     return m;
 }
 
@@ -3077,6 +3099,7 @@ map.on('click', function(e) {
         // opens, so it shows the current altitude and picks up the mission
         // default once one has been set.
         m.bindPopup(function () { return wpPopupHtml(m); });
+        wireWaypointDrag(m);
         waypointMarkers.push(m);
         allWaypointLayers.push(m);
         waypointLine.addLatLng([lat, lon]);
@@ -3110,6 +3133,116 @@ map.on('click', function(e) {
         });
     })(targetMarker);
 });
+
+// ---- a waypoint held, and dragged to another place --------------------
+// Held first, for this long. A press that moves at once goes on dragging the
+// map, and a click goes on opening the popup, as they always did - and no
+// waypoint is moved by a slip of the hand.
+//
+// Nothing reaches the vehicle by it: like an altitude typed into the popup,
+// it goes with Start Mission or Update.
+var WP_HOLD_MS = 300;
+var WP_STILL_PX = 3;        // as far as the map lets a click wander
+var wpPress = null;         // the button is down on a waypoint
+var wpHeld = false;         // and has been for long enough
+var wpDropped = false;      // let go this moment: the click after it is none
+
+function wireWaypointDrag(m) {
+    m.on('mousedown', function (e) {
+        var ev = e.originalEvent;
+        dropWaypoint();
+        if (ev.button !== 0 || ev.shiftKey) { return; }
+        wpPress = {m: m, x: ev.clientX, y: ev.clientY, moved: false,
+                   timer: setTimeout(holdWaypoint, WP_HOLD_MS)};
+    });
+}
+
+// Being dragged: what comes in about it is about the place it has left.
+function underTheHand(m) { return !!wpPress && wpPress.moved && wpPress.m === m; }
+
+function showWaypointHeld(m, on) {
+    var el = m.getElement();
+    if (el) { el.classList.toggle('wp-held', on); }
+}
+
+function holdWaypoint() {
+    if (!wpPress || allWaypointLayers.indexOf(wpPress.m) < 0) { return; }
+    wpHeld = true;
+    wpPress.at = map.latLngToContainerPoint(wpPress.m.getLatLng());
+    map.dragging.disable();             // this press is not the map's any more
+    L.DomUtil.disableTextSelection();
+    map.getContainer().classList.add('wp-holding');
+    showWaypointHeld(wpPress.m, true);
+}
+
+function dragWaypoint(ev) {
+    if (!wpPress) { return; }
+    if (!(ev.buttons & 1)) { dropWaypoint(); return; }  // let go out of sight
+    var dx = ev.clientX - wpPress.x, dy = ev.clientY - wpPress.y;
+    var m = wpPress.m;
+    if (!wpPress.moved) {
+        if (Math.abs(dx) + Math.abs(dy) < WP_STILL_PX) { return; }
+        if (!wpHeld) { dropWaypoint(); return; }        // the map's
+        wpPress.moved = true;
+        map.closePopup();
+        // About the place it is leaving: worked out afresh where it is put.
+        m._clearance = null;
+        m._belowTerrain = m._outsideFence = false;
+        refreshWpIcon(m);
+        legWarningLayers = legWarningLayers.filter(function (line) {
+            if (line._wpEnds.indexOf(m) < 0) { return true; }
+            map.removeLayer(line);
+            return false;
+        });
+        while (fenceLegLayers.length) { map.removeLayer(fenceLegLayers.pop()); }
+    }
+    // Not out of the map, where it could not be taken hold of again.
+    var size = map.getSize();
+    m.setLatLng(map.containerPointToLatLng([
+        Math.max(0, Math.min(size.x, wpPress.at.x + dx)),
+        Math.max(0, Math.min(size.y, wpPress.at.y + dy))]));
+    redrawRouteOf(m);
+}
+
+function dropWaypoint() {
+    var press = wpPress;
+    if (!press) { return; }
+    clearTimeout(press.timer);
+    wpPress = null;
+    if (!wpHeld) { return; }
+    wpHeld = false;
+    map.dragging.enable();
+    L.DomUtil.enableTextSelection();
+    map.getContainer().classList.remove('wp-holding');
+    showWaypointHeld(press.m, false);
+    if (!press.moved) { return; }
+    wpDropped = true;
+    setTimeout(function () { wpDropped = false; }, 0);
+    // Cleared or replaced under the hand.
+    if (allWaypointLayers.indexOf(press.m) < 0) { return; }
+    refreshWpIcon(press.m);
+    var at = press.m.getLatLng();
+    if (bridge) { bridge.waypointMoved(press.m._wpId, at.lat, at.lng); }
+}
+
+// The line through the waypoints of the route this one is of.
+function redrawRouteOf(m) {
+    var route = waypointMarkers.indexOf(m) >= 0
+        ? waypointMarkers.concat([waypointLine]) : sentLayers;
+    if (route.indexOf(m) < 0) { return; }
+    var places = [], line = null;
+    for (var i = 0; i < route.length; i++) {
+        if (route[i]._wpId) { places.push(route[i].getLatLng()); }
+        else { line = route[i]; }
+    }
+    if (line) { line.setLatLngs(places); }
+}
+
+document.addEventListener('mousemove', dragWaypoint, true);
+document.addEventListener('mouseup', dropWaypoint, true);
+document.addEventListener('click', function (e) {
+    if (wpDropped) { e.stopPropagation(); e.preventDefault(); }
+}, true);
 
 function setWaypointMode(enabled) {
     waypointMode = enabled;
@@ -3188,6 +3321,7 @@ function uncommitWaypoints(points, oldIsAboard) {
         m._wpFrame = byId[m._wpId][3];
         m._wpSentAlt = m._wpSentCmd = undefined;
         m._wpSendingAlt = m._wpSendingCmd = undefined;
+        m._wpSentAt = m._wpSendingAt = undefined;
         markers.push(m);
     }
     if (!markers.length || !line) { return; }
@@ -4188,6 +4322,7 @@ class Bridge(QObject):
     waypoint_alt_changed = Signal(int, float)
     waypoint_cmd_changed = Signal(int, str)
     waypoint_act = Signal(int)
+    waypoint_moved = Signal(int, float, float)
     adsb_toggled = Signal(bool)
     adsb_center_changed = Signal(float, float)
     tile_cache_limit_changed = Signal(int)
@@ -4233,6 +4368,11 @@ class Bridge(QObject):
     def waypointAct(self, wp_id):
         """ACT pressed in a waypoint's popup: fly to it now."""
         self.waypoint_act.emit(int(wp_id))
+
+    @Slot(int, float, float)
+    def waypointMoved(self, wp_id, lat, lon):
+        """A waypoint held and dragged to another place."""
+        self.waypoint_moved.emit(int(wp_id), lat, lon)
 
     @Slot(str)
     def fenceRequested(self, points_json):
@@ -4331,6 +4471,7 @@ class MapView(QWebEngineView):
     waypoint_alt_changed = Signal(int, float)
     waypoint_cmd_changed = Signal(int, str)
     waypoint_act = Signal(int)
+    waypoint_moved = Signal(int, float, float)
     adsb_toggled = Signal(bool)
     adsb_center_changed = Signal(float, float)
     tile_cache_limit_changed = Signal(int)
@@ -4381,6 +4522,8 @@ class MapView(QWebEngineView):
             self.waypoint_cmd_changed, Qt.ConnectionType.QueuedConnection)
         self._bridge.waypoint_act.connect(
             self.waypoint_act, Qt.ConnectionType.QueuedConnection)
+        self._bridge.waypoint_moved.connect(
+            self.waypoint_moved, Qt.ConnectionType.QueuedConnection)
         self._bridge.fence_requested.connect(
             self.fence_requested, Qt.ConnectionType.QueuedConnection)
         self._bridge.fence_cleared.connect(
@@ -4697,7 +4840,7 @@ class MapView(QWebEngineView):
         """The altitudes just sent, for when the vehicle accepts them."""
         self._run_js("noteMissionSending(%s);" % json.dumps(
             [[w["id"], float(default_alt if w["alt"] is None else w["alt"]),
-              w.get("cmd", "WAYPOINT")]
+              w.get("cmd", "WAYPOINT"), [w["lat"], w["lon"]]]
              for w in waypoints]))
 
     def set_waypoint_kind(self, wp_id, cmd, alt):

@@ -943,6 +943,7 @@ class WaypointTerrainWorker(QThread):
     # cooldown, so a pass before that expires costs nothing but the
     # arithmetic - and once it does expire the ground appears on its own.
     RETRY_INTERVAL_S = 5.0
+    _request = None
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1020,6 +1021,11 @@ class WaypointTerrainWorker(QThread):
         ground = self._provider.elevation(lat, lon)
         return None if ground is None else float(amsl - ground)
 
+    def again(self):
+        """Answer the request there is once more. Thread-safe."""
+        with self._lock:
+            self._last_done = None
+
     def clear(self):
         with self._lock:
             self._request = (None, (), frozenset())
@@ -1094,6 +1100,13 @@ class WaypointTerrainWorker(QThread):
             self._retry_at = (
                 None if complete or not self._provider.retry_pending()
                 else time.monotonic() + self.RETRY_INTERVAL_S)
+            asked = self._request
+            if asked is not None and asked is not req:
+                # A tile can take long. A point put somewhere else, or to
+                # another height, meanwhile: this is not about it any more.
+                still = {p[0] for p in set(points) & set(asked[1])}
+                clearances = [c for c in clearances if c[0] in still]
+                legs = [g for g in legs if g[0] in still and g[1] in still]
             self.result_ready.emit(clearances, legs)
 
     def _leg_clearance(self, home_alt, a, b):

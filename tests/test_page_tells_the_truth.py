@@ -144,7 +144,7 @@ var TR_SCALE_MIN = 5, TR_SCALE_MAX = 2000, trScaleM = 120;
 function trRenderTerrainRadar() {}
 """
 NAMES = ("wpTypedAlt", "wpAltText", "wpFrameTag",
-         "applyWaypoint", "wpIsDirty", "noteMissionSending",
+         "applyWaypoint", "wpIsDirty", "wpIsMoved", "noteMissionSending",
          "markMissionSent", "setWaypointKind", "refreshWaypointIcons",
          "refreshActButton", "wpCanAct",
          "markMissionUnsent", "commitWaypoints", "uncommitWaypoints",
@@ -476,7 +476,11 @@ function shape(kind, at, style) {
     return s;
 }
 var plainPolygon = L.polygon;
-L.marker = function (at) { return shape('marker', at); };
+L.marker = function (at) {
+    var s = shape('marker', at);
+    s.getLatLng = function () { return {lat: at[0], lng: at[1]}; };
+    return s;
+};
 L.polyline = function (at) { return shape('line', at); };
 L.circle = function (at, style) { return shape('circle', at, style); };
 L.circleMarker = function (at, style) { return shape('point', at, style); };
@@ -485,6 +489,8 @@ function waypointIcon() {}
 function wpFrameNote() { return ''; }
 function wpPopupHtml() { return 'EDIT'; }
 map.removeLayer = function (l) { gone.push(l); };
+var canDrag = [];
+function wireWaypointDrag(m) { canDrag.push(m._wpId); }
 bridge.planReadPressed = function (edited) { asked.push(edited); };
 var yellow = {_wpId: 1, _wpNum: 1, _wpAlt: null, _wpCmd: 'WAYPOINT'};
 var old = {_wpId: 2, _wpNum: 1, _wpAlt: 80, _wpSentAlt: 80, _wpSent: true,
@@ -513,6 +519,8 @@ note("with the aircraft's own numbers, and one line through them",
 note("a waypoint is edited as ever, and is not marked as changed",
      js("sentLayers[0].popup() == 'EDIT' && !wpIsDirty(sentLayers[0])",
         optional=True))
+note("and it can be dragged, but not one of a type not made here",
+     js("canDrag") == [1000001], js("canDrag"))
 note("a type not made here is only shown, by its name",
      js("var html = sentLayers[1].popup(); html.indexOf('LOITER TURNS') > 0"
         " && html.indexOf('Update sends it back unchanged') > 0"
