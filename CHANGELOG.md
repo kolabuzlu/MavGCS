@@ -1,5 +1,8 @@
 # MavGCS Changelog
 
+## V2.8.0 - Waypoint dragging added.
+Bug fixes and improvements.
+
 ## V2.7.2 - Bug fixes and improvements.
 
 ## V2.7.1 - Bug fixes and improvements.
