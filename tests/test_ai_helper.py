@@ -1,8 +1,8 @@
 """The AI Helper looks on: it is right about what it says, and gives no orders.
 
-Asked for on 2026-12-30, with two rules: Claude only when switched on (it is
-not in this version), and nothing that is critical to the flight ever goes to
-the aircraft from here.
+Asked for on 2026-12-30, with two rules: Claude only when switched on (see
+test_claude.py), and nothing that is critical to the flight ever goes to the
+aircraft from here.
 
 1. Every line the program says about an order is known to the helper, or is
    on the list below of those that are about no order. A line changed or
@@ -46,6 +46,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 import adsb_provider
 import ai_helper
 import app_paths
+import claude_online
 import fpv_view
 import main as app_main
 import map_view
@@ -637,6 +638,7 @@ app_main.MainWindow._report_graphics_adapter = lambda _s: None
 map_view.MapView.setHtml = fpv_view.FpvView.setHtml = lambda *_a: None
 map_view.MapView._run_js = lambda _s, script: None
 app = QApplication.instance() or QApplication(sys.argv)
+claude_online._windows_read = lambda _name: ""      # not the pilot's own key
 w = app_main.MainWindow("udp:127.0.0.1:14999")
 
 
@@ -840,8 +842,10 @@ imported = {a.name.split(".")[0] for n in ast.walk(tree)
             if isinstance(n, ast.Import) for a in n.names}
 imported |= {n.module.split(".")[0] for n in ast.walk(tree)
              if isinstance(n, ast.ImportFrom)}
-note("the helper's file has no way to the aircraft, nor to the internet",
-     imported == {"html", "math", "re", "time", "collections", "PySide6"},
+note("the helper's file has no way to the aircraft, nor to the internet but "
+     "by Claude's",
+     imported == {"html", "math", "re", "time", "traceback", "collections",
+                  "PySide6", "claude_online", "claude_windows"},
      sorted(imported))
 hooks = [n for c in ast.walk(ast.parse(main_source))
          if isinstance(c, ast.ClassDef) and c.name == "MainWindow"

@@ -355,6 +355,7 @@ from terrain_provider import (TerrainRadarWorker, WaypointTerrainWorker,
                               PointElevationWorker)
 from adsb_provider import AdsbWorker
 from ai_helper import Helper, HelperWindow, ScreenData
+from claude_online import Claude
 from tile_cache import TileCacheServer
 from fpv_view import FpvView
 from app_paths import (data_dir, is_frozen, load_settings,
@@ -6700,6 +6701,7 @@ class MainWindow(QMainWindow):
         if "mode" in status_dict and "armed" in status_dict:
             self._tell_helper("on_vehicle", status_dict["mode"],
                               status_dict["armed"] == "YES")
+        self._tell_helper("on_status", status_dict)
         # The EKF and vibration colours already exist for the HUD flags;
         # the systems strip takes the same readings so a raised variance
         # or a shaking airframe shows there too.
@@ -6894,9 +6896,16 @@ class MainWindow(QMainWindow):
     def _on_helper_attitude(self, *_reading):
         self._tell_helper("on_screen_message", "attitude")
 
-    def _on_helper_position(self, lat, lon, *_reading):
+    def _on_helper_position(self, lat, lon, alt_relative, *_reading):
         self._tell_helper("on_screen_message", "position")
         self._tell_helper("on_fix", lat, lon)
+        self._tell_helper("on_reading", "height", alt_relative)
+
+    def _on_helper_speed(self, _airspeed, groundspeed, *_reading):
+        self._tell_helper("on_reading", "speed", groundspeed)
+
+    def _on_helper_text(self, text, _severity):
+        self._tell_helper("on_text", text)
 
     def _on_helper_target(self, bearing_deg, distance_m):
         self._tell_helper("on_target", bearing_deg, distance_m)
@@ -6908,7 +6917,8 @@ class MainWindow(QMainWindow):
         """The AI Helper button."""
         if self._helper_window is None:
             self._helper_window = HelperWindow(
-                self._helper, self._helper_look, self)
+                self._helper, self._helper_look, self,
+                Claude(load_settings, save_setting))
             self._helper_window.screen_data_requested.connect(
                 self.on_helper_screen_data)
         window = self._helper_window
@@ -8413,6 +8423,7 @@ class MainWindow(QMainWindow):
         self.link.trim_throttle_update.connect(self._on_trim_throttle)
         self.link.elevator_status.connect(self._on_elevator_status)
         self.link.vfr_update.connect(self.on_vfr)
+        self.link.vfr_update.connect(self._on_helper_speed)
         self.link.battery_power_update.connect(self.on_battery_power)
         self.link.battery_limits_update.connect(self.on_battery_limits)
         self.link.battery_state_update.connect(self.on_battery_state)
@@ -8452,6 +8463,7 @@ class MainWindow(QMainWindow):
             self.on_terrain_upload_finished)
         self.link.ekf_variances_update.connect(self.sensor_panel.set_variances)
         self.link.status_text_update.connect(self.on_status_text)
+        self.link.status_text_update.connect(self._on_helper_text)
         self.link.start()
 
     def on_add_link_requested(self, connection_string):
@@ -8751,7 +8763,7 @@ class MainWindow(QMainWindow):
         for summary in self.findChildren(FlightSummaryDialog):
             summary.close()
         if self._helper_window is not None:
-            self._helper_window.close()
+            self._helper_window.shut()
         if self.link is not None:
             self.link.stop()
         self.vehicle_terrain_worker.wind_down()

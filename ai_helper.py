@@ -6,6 +6,9 @@ the aircraft: the main window tells it what is said there, and the one thing
 it can ask the main window for is less screen data, or normal screen data
 again, when the pilot presses that button (the user's rules, 2026-12-30).
 
+Claude has a panel here, and is off until the pilot switches it on: see
+claude_windows.py for what it shows and claude_online.py for what it is told.
+
 An order counts as confirmed only when the aircraft has said so: by its
 answer or, when that was lost on the way, by what it says of itself (its
 mode, armed or not, the place it flies to). What the main window's message
@@ -18,11 +21,15 @@ import html
 import math
 import re
 import time
+import traceback
 from collections import deque
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel,
-                               QPushButton, QScrollArea, QVBoxLayout)
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
+                               QScrollArea, QVBoxLayout)
+
+from claude_online import FlightLog
+from claude_windows import ClaudePanel, panel
 
 WAIT, OK, WARN, BAD = "wait", "ok", "warn", "bad"
 
@@ -719,6 +726,7 @@ class Helper:
         self.log = OrderLog()
         self.quality = LinkQuality()
         self.screen = ScreenData()
+        self.flight = FlightLog()       # for a question to Claude
         self.contacts = None
         self.fault = ""
 
@@ -726,7 +734,25 @@ class Helper:
         self.log.hear(text, time.monotonic())
 
     def on_vehicle(self, mode, armed):
-        self.log.on_vehicle(mode, armed, time.monotonic())
+        now = time.monotonic()
+        self.log.on_vehicle(mode, armed, now)
+        self.flight.on_vehicle(mode, armed, now)
+
+    def on_text(self, text):
+        """A line of the message log."""
+        self.flight.on_text(text, time.monotonic())
+
+    def on_reading(self, name, value):
+        self.flight.on_reading(name, float(value), time.monotonic())
+
+    # What the status of the aircraft carries, and its name in the flight log.
+    READINGS = {"dist_home": "away", "battery_remaining": "percent",
+                "battery_voltage": "volts", "battery_mah": "used"}
+
+    def on_status(self, status):
+        for key, name in self.READINGS.items():
+            if status.get(key, "--") != "--":
+                self.on_reading(name, status[key])
 
     def on_altitude_answer(self, accepted):
         self.log.on_altitude_answer(accepted, time.monotonic())
@@ -743,6 +769,7 @@ class Helper:
         now = time.monotonic()
         self.quality.add(stats, now)
         self.log.tick(now)
+        self.flight.on_second(self.quality.lost(now), self.quality.links, now)
         return self.screen.tick(
             now, self.quality.lost(now, ScreenData.LOOK_S))
 
@@ -762,6 +789,7 @@ class Helper:
 
     def link_closed(self):
         self.log.link_closed(time.monotonic())
+        self.flight.link_closed(time.monotonic())
         self.quality.clear()
         self.screen.reset()
 
@@ -777,10 +805,11 @@ class HelperWindow(QDialog):
     SHOWN = 20
     NEAR_KM = 20.0
 
-    def __init__(self, helper, look, parent=None):
+    def __init__(self, helper, look, parent=None, claude=None):
         """`look` gives what only the main window knows, as a dict:
         connected, heard_ago, rates, adsb (off, silent, elsewhere or on),
-        lat, lon, amsl - the last three None while they are not fresh."""
+        lat, lon, amsl - the last three None while they are not fresh.
+        `claude` is on or off (claude_online.Claude), or not there at all."""
         super().__init__(parent)
         self._helper = helper
         self._look = look
@@ -809,7 +838,7 @@ class HelperWindow(QDialog):
         outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(8)
 
-        link = self._panel(outer, "Link to the plane")
+        link = panel(outer, "Link to the plane")
         self.word = QLabel()
         link.itemAt(0).layout().addWidget(self.word)
         values = QHBoxLayout()
@@ -844,7 +873,7 @@ class HelperWindow(QDialog):
         buttons.addStretch(1)
         link.addLayout(buttons)
 
-        orders = self._panel(outer, "Your commands", 1)
+        orders = panel(outer, "Your commands", 1)
         self.orders = QLabel()
         self.orders.setTextFormat(Qt.TextFormat.RichText)
         self.orders.setWordWrap(True)
@@ -857,7 +886,7 @@ class HelperWindow(QDialog):
         scroll.setWidget(self.orders)
         orders.addWidget(scroll, 1)
 
-        air = self._panel(outer, "Aircraft nearby (ADS-B)")
+        air = panel(outer, "Aircraft nearby (ADS-B)")
         self.air = QLabel()
         self.air.setTextFormat(Qt.TextFormat.RichText)
         self.air.setWordWrap(True)
@@ -865,6 +894,10 @@ class HelperWindow(QDialog):
                               | Qt.AlignmentFlag.AlignLeft)
         self.air.setMinimumHeight(66)
         air.addWidget(self.air)
+
+        self.claude = None
+        if claude is not None:
+            self.claude = ClaudePanel(self, outer, claude, helper, look)
 
         note = QLabel("The helper never flies the plane. All it can ask the plane "
                       "for is less screen data.")
@@ -876,21 +909,6 @@ class HelperWindow(QDialog):
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self.refresh)
         self.refresh()
-
-    def _panel(self, outer, title, stretch=0):
-        frame = QFrame()
-        frame.setObjectName("panel")
-        inside = QVBoxLayout(frame)
-        inside.setContentsMargins(10, 8, 10, 8)
-        inside.setSpacing(6)
-        row = QHBoxLayout()
-        head = QLabel(title)
-        head.setObjectName("head")
-        row.addWidget(head)
-        row.addStretch(1)
-        inside.addLayout(row)
-        outer.addWidget(frame, stretch)
-        return inside
 
     def _button(self, text, reduced):
         button = QPushButton(text)
@@ -911,6 +929,15 @@ class HelperWindow(QDialog):
         self._timer.stop()
         super().hideEvent(event)
 
+    def shut(self):
+        """MavGCS closes, and a fault here must not keep it from that."""
+        try:
+            if self.claude is not None:
+                self.claude.shut()
+        except Exception:
+            traceback.print_exc()
+        self.close()
+
     # ---- drawing ----
 
     def _coloured(self, text, state):
@@ -926,6 +953,12 @@ class HelperWindow(QDialog):
         self._draw_advice(known, now)
         self._draw_orders()
         self._draw_air(known)
+        if self.claude is not None:
+            try:
+                self.claude.refresh(now)
+            except Exception as exc:
+                self._helper.fault = (self._helper.fault
+                                      or type(exc).__name__)
 
     def _draw_link(self, known, now):
         quality = self._helper.quality
