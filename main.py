@@ -319,6 +319,7 @@ import itertools
 import json
 import re
 import time
+import traceback
 import weakref
 from collections import deque
 from datetime import datetime
@@ -353,6 +354,7 @@ import terrain_provider
 from terrain_provider import (TerrainRadarWorker, WaypointTerrainWorker,
                               PointElevationWorker)
 from adsb_provider import AdsbWorker
+from ai_helper import Helper, HelperWindow, ScreenData
 from tile_cache import TileCacheServer
 from fpv_view import FpvView
 from app_paths import (data_dir, is_frozen, load_settings,
@@ -4100,6 +4102,7 @@ class ConnectionPanel(QGroupBox):
     disconnect_requested = Signal()
     update_requested = Signal()
     telemetry_settings_requested = Signal()
+    helper_requested = Signal()
 
     FIELD_HEIGHT = 24
     UPDATE_STYLE = "color: #aaa; font-size: 9px; padding: 2px 6px;"
@@ -4262,6 +4265,23 @@ class ConnectionPanel(QGroupBox):
         # way to tell what they were.
         outer.addWidget(self.link_stats_label)
 
+        # In the empty stretch left of Find, and not in the row's layout: the
+        # row is a few pixels short of it, and every button in it would have
+        # moved (the user's word: "not any single pixel should move"). It is
+        # put beside Find wherever that is. See eventFilter.
+        self.helper_btn = QPushButton("AI Helper", self)
+        self.helper_btn.setFixedHeight(self.FIELD_HEIGHT)
+        self.helper_btn.setStyleSheet(
+            "color: #b39ddb; font-size: 9px; padding: 2px 3px;")
+        self.helper_btn.setToolTip(
+            "How good the link is, what became of your commands, and the "
+            "aircraft nearby. It never flies the plane: all it can ask for "
+            "is less screen data.")
+        # Not in the row of fields the Tab key goes through either.
+        self.helper_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.helper_btn.clicked.connect(self.helper_requested)
+        self.find_btn.installEventFilter(self)
+
         self._refresh_serial_ports()
         self._on_protocol_changed(self.protocol_combo.currentText())
         if self.protocol_combo.currentText() == "Serial":
@@ -4272,6 +4292,16 @@ class ConnectionPanel(QGroupBox):
                     self.serial_port_combo.setCurrentIndex(i)
             if default_port in self.BAUD_RATES:
                 self.baud_combo.setCurrentText(default_port)
+
+    def eventFilter(self, watched, event):
+        """Find was placed: AI Helper goes to the left of it."""
+        if watched is self.find_btn and event.type() in (
+                QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show):
+            width = self.helper_btn.sizeHint().width()
+            self.helper_btn.setGeometry(
+                self.find_btn.x() - 3 - width, self.find_btn.y(),
+                width, self.FIELD_HEIGHT)
+        return super().eventFilter(watched, event)
 
     def _refresh_serial_ports(self):
         self.serial_port_combo.clear()
@@ -4986,6 +5016,10 @@ class MainWindow(QMainWindow):
         self.messages_panel = MessagesPanel()
         self.sensor_panel = SensorHealthPanel()
         self.connection_panel = ConnectionPanel(*self._split_connection_string(connection_string))
+        # The AI Helper: what it knows, from the start, and its window, once
+        # it is asked for.
+        self._helper = Helper()
+        self._helper_window = None
         # The meter lives on the connection panel, beside the buttons
         # it belongs with; this is how the handler reaches it.
         self.link_stats_label = self.connection_panel.link_stats_label
@@ -5227,6 +5261,7 @@ class MainWindow(QMainWindow):
 
         self.adsb_worker = AdsbWorker(self)
         self.adsb_worker.contacts_ready.connect(self.map_view.update_adsb_contacts)
+        self.adsb_worker.contacts_ready.connect(self._on_helper_contacts)
         self.adsb_worker.start()
 
         left_content = QWidget()
@@ -5426,6 +5461,8 @@ class MainWindow(QMainWindow):
         self.connection_panel.update_requested.connect(self.on_check_updates)
         self.connection_panel.telemetry_settings_requested.connect(
             self.on_telemetry_settings)
+        self.connection_panel.helper_requested.connect(
+            self.on_helper_requested)
 
         self.map_view.fly_to_here.connect(self.on_fly_to_here)
         self.map_view.waypoint_added.connect(self.on_waypoint_added)
@@ -6028,6 +6065,7 @@ class MainWindow(QMainWindow):
         att, pos, full = dialog.save()
         if self.link is not None:
             self.link.set_stream_rates(att, pos, full)
+            self._tell_helper("settings_taken")
             self.link.set_elevator_direction(dialog.elev_combo.currentData())
             self.link.set_cog_enabled(dialog.cog_box.isChecked())
         self._push_cog_status()
@@ -6659,6 +6697,9 @@ class MainWindow(QMainWindow):
     def on_status(self, status_dict):
         for key, value in status_dict.items():
             self.telemetry.set_value(key, value)
+        if "mode" in status_dict and "armed" in status_dict:
+            self._tell_helper("on_vehicle", status_dict["mode"],
+                              status_dict["armed"] == "YES")
         # The EKF and vibration colours already exist for the HUD flags;
         # the systems strip takes the same readings so a raised variance
         # or a shaking airframe shows there too.
@@ -6829,6 +6870,84 @@ class MainWindow(QMainWindow):
             # Whatever was there is now overwritten by real feedback, so
             # it is no longer ours to clear.
             self._link_message_shown = False
+        self._tell_helper("hear", message)
+
+    # ---- the AI Helper (see ai_helper.py) ---------------------------------
+
+    def _tell_helper(self, what, *args):
+        """Pass on to the helper what has just happened here.
+
+        It only looks on, so a fault in it must not reach anything else. It
+        is not hidden either: its window says so.
+        """
+        try:
+            return getattr(self._helper, what)(*args)
+        except Exception as exc:
+            if not self._helper.fault:
+                traceback.print_exc()
+            self._helper.fault = "%s: %s" % (type(exc).__name__, exc)
+            return None
+
+    def _on_helper_contacts(self, contacts):
+        self._tell_helper("on_contacts", contacts)
+
+    def _on_helper_attitude(self, *_reading):
+        self._tell_helper("on_screen_message", "attitude")
+
+    def _on_helper_position(self, lat, lon, *_reading):
+        self._tell_helper("on_screen_message", "position")
+        self._tell_helper("on_fix", lat, lon)
+
+    def _on_helper_target(self, bearing_deg, distance_m):
+        self._tell_helper("on_target", bearing_deg, distance_m)
+
+    def _on_helper_altitude(self, accepted):
+        self._tell_helper("on_altitude_answer", accepted)
+
+    def on_helper_requested(self):
+        """The AI Helper button."""
+        if self._helper_window is None:
+            self._helper_window = HelperWindow(
+                self._helper, self._helper_look, self)
+            self._helper_window.screen_data_requested.connect(
+                self.on_helper_screen_data)
+        window = self._helper_window
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _helper_look(self):
+        """What the helper's window asks for each time it is drawn."""
+        fix = self._last_fix
+        fresh = (self.link is not None and self._placed and fix is not None
+                 and time.time() - fix["at"] < 5.0)
+        lat, lon = (fix["lat"], fix["lon"]) if fresh else (None, None)
+        near = (lat, lon) if fresh else (self._last_lat, self._last_lon)
+        return {
+            "connected": self.link is not None,
+            "heard_ago": self.link.heard_ago() if self.link else None,
+            "rates": TelemetryRatesDialog.current(),
+            "adsb": self.adsb_worker.state(
+                near[0] or 0.0, near[1] or 0.0, HelperWindow.NEAR_KM),
+            "lat": lat, "lon": lon,
+            "amsl": self._last_amsl_alt if fresh else None,
+        }
+
+    def on_helper_screen_data(self, reduced):
+        """Reduce screen data, or Back to normal, pressed in its window."""
+        if self.link is None:
+            return
+        self._tell_helper("ask_screen_data", reduced,
+                          TelemetryRatesDialog.current())
+        self._ask_screen_data()
+
+    def _ask_screen_data(self):
+        """How often the aircraft is to send its attitude and position: the
+        one thing that ever goes out for the helper."""
+        hz = ScreenData.REDUCED_HZ
+        self.link.ask_screen_data(
+            *((hz, hz, False) if self._helper.screen.reduced
+              else TelemetryRatesDialog.current()))
 
     def on_arm_requested(self, arm, force):
         link = self._require_link()
@@ -7585,6 +7704,7 @@ class MainWindow(QMainWindow):
         self.link_stats_label.setText("")
         self.link_stats_label.setToolTip(self._link_stats_tip)
         self.connection_panel.set_links([])
+        self._tell_helper("link_closed")
 
     def on_link_stats(self, stats):
         """The radio meter, once a second."""
@@ -7592,6 +7712,8 @@ class MainWindow(QMainWindow):
             # Sent just before the link stopped, delivered just after:
             # it would put back the figures Disconnect has just cleared.
             return
+        if self._tell_helper("on_stats", stats):
+            self._ask_screen_data()
         links = stats.get("links") or []
         if len(links) >= 2:
             # Several links to the aircraft: every one of them on the same
@@ -8276,9 +8398,13 @@ class MainWindow(QMainWindow):
             TelemetryRatesDialog.elevator_direction())
         self.link.set_cog_enabled(TelemetryRatesDialog.cog_enabled())
         self.link.attitude_update.connect(self.on_attitude)
+        self.link.attitude_update.connect(self._on_helper_attitude)
         self.link.position_update.connect(self.on_position)
+        self.link.position_update.connect(self._on_helper_position)
+        self.link.altitude_answered.connect(self._on_helper_altitude)
         self.link.ground_track_update.connect(self.on_ground_track)
         self.link.nav_target_update.connect(self.on_nav_target)
+        self.link.nav_target_update.connect(self._on_helper_target)
         self.link.turn_rate_update.connect(self.on_turn_rate)
         self.link.home_bearing_update.connect(self.on_home_bearing)
         self.link.home_position_update.connect(self.on_home_position)
@@ -8624,6 +8750,8 @@ class MainWindow(QMainWindow):
         self._save_position()
         for summary in self.findChildren(FlightSummaryDialog):
             summary.close()
+        if self._helper_window is not None:
+            self._helper_window.close()
         if self.link is not None:
             self.link.stop()
         self.vehicle_terrain_worker.wind_down()

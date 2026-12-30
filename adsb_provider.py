@@ -24,6 +24,7 @@ so each has its own small parser.
 
 import http.client
 import json
+import math
 import threading
 import time
 import urllib.request
@@ -97,10 +98,15 @@ class AdsbWorker(QThread):
         # When a feed last answered with the contacts now on the map, or
         # None while there are none up.
         self._answered_at = None
+        # Around which point that was asked, and when the overlay was
+        # switched on: for state().
+        self._answered_for = None
+        self._enabled_at = 0.0
 
     def set_enabled(self, enabled: bool):
         with self._lock:
             self._enabled = enabled
+            self._enabled_at = time.monotonic()
         if enabled:
             self._wake.set()  # poll immediately rather than waiting out the interval
         else:
@@ -109,6 +115,28 @@ class AdsbWorker(QThread):
     def update_center(self, lat: float, lon: float):
         with self._lock:
             self._center = (lat, lon)
+
+    def state(self, lat, lon, within_km):
+        """What an empty list means, for whoever asks about one place.
+
+        "off"; "silent", no feed having answered of late; "elsewhere", the
+        map being so far from there that those near it were not asked for;
+        or "on".
+        """
+        with self._lock:
+            enabled, since = self._enabled, self._enabled_at
+        at, place = self._answered_at, self._answered_for
+        if not enabled:
+            return "off"
+        if (at is None or place is None or at < since
+                or time.monotonic() - at > 2 * CONTACTS_STALE_S):
+            return "silent"
+        north = (lat - place[0]) * 111.32
+        east = (((lon - place[1] + 180.0) % 360.0 - 180.0) * 111.32
+                * math.cos(math.radians(lat)))
+        if math.hypot(north, east) + within_km > RADIUS_NM * 1.852:
+            return "elsewhere"
+        return "on"
 
     def run(self):
         while self._running:
@@ -226,6 +254,7 @@ class AdsbWorker(QThread):
                 return
             answered = True
             self._answered_at = time.monotonic()
+            self._answered_for = (lat, lon)
             shown = dict(merged)
             for later, _template, _parser in PROVIDERS[at + 1:]:
                 for key, contact in self._last_given.get(later, {}).items():

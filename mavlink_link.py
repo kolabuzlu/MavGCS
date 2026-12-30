@@ -573,6 +573,8 @@ class MavlinkLink(QThread):
     fence_failed = Signal(str)
     # What the aircraft has aboard, read whole: a PlanRead.
     plan_read = Signal(object)
+    # A Change Altitude answered by the aircraft: taken, or refused.
+    altitude_answered = Signal(bool)
     # The fence aboard, as check_fence read it, or None and why not.
     fence_checked = Signal(object, str)
     # The fence was to go on again, and the aircraft has not said that it is.
@@ -1570,6 +1572,8 @@ class MavlinkLink(QThread):
                         and getattr(msg, "mission_type", 0) == 0):
                     # No upload and no clear to be about: Change Altitude's.
                     self._order_answered(order)
+                    self.altitude_answered.emit(
+                        msg.type == mavutil.mavlink.MAV_MISSION_ACCEPTED)
                     continue
                 # Both lists speak this protocol, so an ACK for the one we
                 # are not uploading is somebody else's business. Older
@@ -2502,6 +2506,44 @@ class MavlinkLink(QThread):
         self._position_hz = position_hz
         self._full_telemetry = full_telemetry
         self.apply_stream_rates()
+
+    def ask_screen_data(self, attitude_hz: float, position_hz: float,
+                        full_telemetry: bool):
+        """set_stream_rates, for the AI Helper: sparing with a weak link.
+
+        Between two sets of rates without full telemetry only these two
+        differ, so only these two go out. Kept as the others are, they are
+        what a link opened again asks for, and what is put back at the end.
+        """
+        if full_telemetry or self._full_telemetry:
+            self.set_stream_rates(attitude_hz, position_hz, full_telemetry)
+            return
+        self._attitude_hz = attitude_hz
+        self._position_hz = position_hz
+        if self._multi:
+            for link in list(self._links):
+                self._on_link(link, self._ask_screen_data_here)
+            return
+        self._ask_screen_data_here()
+
+    def _ask_screen_data_here(self):
+        """ask_screen_data, on whichever link self.master is."""
+        if self.master is None:
+            return
+        try:
+            with self._send_lock:
+                self._set_interval(
+                    mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE,
+                    int(1_000_000 / self._attitude_hz))
+                self._set_interval(
+                    mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
+                    int(1_000_000 / self._position_hz))
+        except Exception:
+            pass        # seen to: the helper asks again until it is so
+
+    def heard_ago(self):
+        """Seconds since the aircraft was last heard, None if it never was."""
+        return time.time() - self._heard_at if self._heard_at else None
 
     # ------------------------------------------------------------------
     # Several links to the one aircraft.
