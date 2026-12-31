@@ -1499,7 +1499,8 @@ note("the helper's file has no way to the aircraft, nor to the internet but "
      "by Claude's and the weather's",
      imported == {"html", "math", "re", "time", "traceback", "collections",
                   "PySide6", "claude_online", "claude_windows", "conditions",
-                  "conditions_windows", "ready", "ready_windows"},
+                  "conditions_windows", "reach", "reach_windows", "ready",
+                  "ready_windows"},
      sorted(imported))
 hooks = [n for c in ast.walk(ast.parse(main_source))
          if isinstance(c, ast.ClassDef) and c.name == "MainWindow"
@@ -1508,10 +1509,11 @@ hooks = [n for c in ast.walk(ast.parse(main_source))
 reached = {n.func.attr for h in hooks for n in ast.walk(h)
            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
            and ast.unparse(n.func.value) in ("self.link", "link")}
-note("and for it the main window asks the link four things only: none of them "
+note("and for it the main window asks the link five things only: none of them "
      "changes anything but how often it is told",
      len(hooks) >= 8 and reached == {"heard_ago", "ask_screen_data",
-                                     "ask_settings", "read_fence_state"},
+                                     "ask_settings", "read_fence_state",
+                                     "simulated"},
      sorted(reached))
 
 

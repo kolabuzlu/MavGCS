@@ -140,6 +140,8 @@ class Head:
 class ConditionsWindow(Child):
     """What the two windows share: their size, and their second."""
 
+    READS = True        # open, it has settings read from the aircraft
+
     def __init__(self, home, title):
         super().__init__(home.window, title, "fixed")
         self._home = home
@@ -209,7 +211,8 @@ class ConditionsWindow(Child):
     def showEvent(self, event):
         super().showEvent(event)
         self._asked_claude = False
-        self._home.opened()
+        if self.READS:
+            self._home.opened()
         self.fit(True)
         self._timer.start()
 
@@ -763,7 +766,7 @@ class Conditions:
 
     def closed(self):
         self.watch.wanted = self.window.isVisible() or any(
-            w.isVisible() for w in self._windows.values())
+            w.isVisible() for w in self._windows.values() if w.READS)
 
     # ---- the buttons ----
 

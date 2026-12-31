@@ -7111,6 +7111,7 @@ class MainWindow(QMainWindow):
                       if repeats(item)],
             "over": self.link is not None and self.link.mission_over,
             "restarts": self.link.restarts if self.link else 0,
+            "simulated": self.link is not None and self.link.simulated(),
         }
 
     def _helper_second(self):
@@ -8962,6 +8963,7 @@ class MainWindow(QMainWindow):
         self._save_position()
         for summary in self.findChildren(FlightSummaryDialog):
             summary.close()
+        self._tell_helper("closing")
         if self._helper_window is not None:
             self._helper_window.shut()
         self._voice.shut()

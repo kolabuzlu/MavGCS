@@ -33,6 +33,8 @@ from claude_windows import (SCROLL, ClaudePanel, Page, free_height,
                             panel)
 from conditions import Watch
 from conditions_windows import Conditions
+from reach import Reach
+from reach_windows import ReachLine
 from ready import prearm
 from ready_windows import ReadyPanel
 
@@ -761,6 +763,11 @@ class LinkQuality:
         for second in silent if guessed else ():
             second[3] *= max(0.0, 1.0 - max(known, late) / guessed)
 
+    def newest(self):
+        """The last second, or None: the list itself, as it is put right
+        later on."""
+        return self._seen[-1] if self._seen else None
+
     def lost(self, now, span=SPAN_S, late=False):
         """Percent of the messages that did not arrive, or None. With `late`
         also those that only have not arrived yet."""
@@ -1006,6 +1013,7 @@ class Helper:
         self.screen = ScreenData()
         self.flight = FlightLog()       # for a question to Claude
         self.watch = Watch(load, save)  # weather and battery
+        self.reach = Reach(self.quality, load, save)    # link by distance
         self.contacts = None
         self.qnh = None                 # hPa
         self.reasons = []               # why it cannot be armed: (when, text)
@@ -1091,8 +1099,19 @@ class Helper:
         battery and mission. Back come the settings to be read from the
         aircraft, if any, and a warning to be said aloud, or ""."""
         now = time.monotonic()
-        self.watch.look(facts(), now)
-        return self.watch.to_read(now), self.watch.to_say(now)
+        facts = facts()
+        self.watch.look(facts, now)
+        names, warning = self.watch.to_read(now), self.watch.to_say(now)
+        try:
+            self.reach.second(facts, now)
+            if self.watch.say and not warning:
+                warning = self.reach.to_say()
+        except Exception as fault:
+            # What the battery has to say goes on all the same.
+            if not self.fault:
+                traceback.print_exc()
+            self.fault = "%s: %s" % (type(fault).__name__, fault)
+        return names, warning
 
     def on_altitude_answer(self, accepted):
         self.log.on_altitude_answer(accepted, time.monotonic())
@@ -1131,10 +1150,15 @@ class Helper:
         """OK in Settings: from now on those rates are asked for."""
         self.screen.reset()
 
+    def closing(self):
+        """MavGCS closes, maybe in the middle of a flight."""
+        self.reach.keep()
+
     def link_closed(self):
         self.log.link_closed(time.monotonic())
         self.flight.link_closed(time.monotonic())
         self.watch.clear()
+        self.reach.link_closed()
         self.quality.clear()
         self.screen.reset()
         self.qnh = None
@@ -1218,13 +1242,18 @@ class HelperWindow(QDialog):
                                  | Qt.AlignmentFlag.AlignLeft)
         # Room for the longest text, so that nothing below it jumps.
         self.advice.setMinimumHeight(72)
-        link.addWidget(self.advice)
         buttons = QHBoxLayout()
         self.reduce_btn = self._button("Reduce screen data", True)
         self.normal_btn = self._button("Back to normal", False)
         buttons.addWidget(self.reduce_btn)
         buttons.addWidget(self.normal_btn)
         buttons.addStretch(1)
+        self.reach = None
+        if voice is None:
+            link.addWidget(self.advice)
+        else:
+            self.reach = ReachLine(self, link, self.advice, buttons,
+                                   helper.reach, look)
         link.addLayout(buttons)
 
         orders = panel(outer, "Your commands", 1)
@@ -1331,7 +1360,7 @@ class HelperWindow(QDialog):
         self._draw_advice(known, now)
         self._draw_orders()
         self._draw_air(known)
-        for part in (self.claude, self.conditions, self.ready):
+        for part in (self.claude, self.conditions, self.ready, self.reach):
             try:
                 if part is not None:
                     part.refresh(now)

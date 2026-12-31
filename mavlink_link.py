@@ -3179,6 +3179,14 @@ class MavlinkLink(QThread):
                 and senders is not None and senders <= then_senders
                 and now - self._vehicle_hb_at <= self.SIMULATOR_QUIET_S)
 
+    def simulated(self):
+        """Whether it is ArduPilot's simulator that is heard: by its answer,
+        or because it has sent SIMSTATE, as no aircraft does. Only for what
+        is told and kept here: terrain goes by _terrain_where alone."""
+        return (self._simulator_holds(time.time())
+                or "SIMSTATE" in getattr(self._link_peer(0.0)[0], "messages",
+                                         ()))
+
     # Set back by more than this, the aircraft's clock has started again. Less
     # is a frame that arrived out of turn, or a switch to a link running late.
     BOOT_CLOCK_BACK_MS = 10_000

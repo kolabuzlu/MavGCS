@@ -725,10 +725,14 @@ pressed(w._helper_window, "Ready to fly?").click()
 standing(6.0, lambda: line("Link").state == GOOD
          and line(FAILSAFE).word == "Switched off")
 kinds = {m.get_type() for m in plane.heard[before:]}
+# After a break of a second or two, and a slow computer is enough for one, the
+# link asks again for what it has asked on connecting.
+OWN = {m.param_id for m in plane.heard[:before]
+       if m.get_type() == "PARAM_REQUEST_READ"}
 note("it only reads settings, and only those of the battery window",
      kinds <= {"PARAM_REQUEST_READ", "HEARTBEAT", "TIMESYNC", "COMMAND_LONG"}
      and {m.param_id for m in plane.heard[before:]
-          if m.get_type() == "PARAM_REQUEST_READ"}
+          if m.get_type() == "PARAM_REQUEST_READ"} - OWN
      <= set(conditions.SETTINGS)
      and {m.command for m in plane.heard[before:]
           if m.get_type() == "COMMAND_LONG"}

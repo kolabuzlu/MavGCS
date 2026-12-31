@@ -404,7 +404,9 @@ with Link() as it:
     it.update(moved_to(2), {2: OLD})
     note("the one it is flying to was moved: it is sent there, and that is "
          "said", it.last("Turning to the new place of waypoint 2")
-         and it.asked() == [2] and it.flies_to()[0] == NEW,
+         # The order goes out just after it is said.
+         and it.wait(lambda: it.asked() == [2]
+                     and it.flies_to()[0] == NEW, 0.5),
          (it.asked(), it.said[-1:]))
     note("it flies there: asked for once",
          it.settle() and it.asked() == [2], it.asked())
