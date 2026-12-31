@@ -44,7 +44,8 @@ def no_network(*_a, **_k):
 
 urllib.request.urlopen = no_network
 
-from PySide6.QtCore import QEventLoop, Qt
+from PySide6.QtCore import QEventLoop, QRect, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton
 
 import ai_helper
@@ -148,6 +149,8 @@ class Stand:
                 to.close_connection = True
                 to.connection.close()
                 return
+            if plan.get("hang") == n:
+                time.sleep(1.5)
             if plan.get("fault") == n:
                 say("error", error={"type": "overloaded_error"})
                 return
@@ -202,7 +205,7 @@ note("a cable's own name is not told",
 
 log = online.FlightLog()
 known = {"connected": True, "heard_ago": 0.1, "lost": 12.0,
-         "links": [{"label": "COM7"}], "reduced": False}
+         "links": [{"label": "COM7"}]}
 note("nothing is known: there is no question",
      online.what_happened(log, [], known, 1000.0) is None
      and online.flight_report(log, [], known, 1000.0) is None)
@@ -213,9 +216,11 @@ log.on_text("PreArm: Compass not healthy", 1005.0)
 log.on_text("ArduPlane V4.7.3 (f1aee7a9)", 1006.0)
 for name, value in (("percent", 98.0), ("volts", 12.6), ("used", 10.0)):
     log.on_reading(name, value, 1050.0)
+log.on_vehicle("LOITER", False, 1059.0)
 log.on_vehicle("TAKEOFF", True, 1060.0)
 for i in range(1200):
     at = 1060.0 + i
+    log.on_vehicle("TAKEOFF" if i < 840 else "RTL", True, at)
     log.on_reading("height", min(2.0 * i - 0.3, 300.0), at)
     log.on_reading("away", 4.0 * i if i < 600 else 4800.0 - 4.0 * i, at)
     log.on_reading("speed", 45.0 if i == 700 else 20.0, at)
@@ -224,7 +229,6 @@ for i in range(1200):
         log.on_reading("volts", 12.6 - i / 1000.0, at)
         log.on_reading("used", 10.0 + i, at)
     log.on_second(40.0 if i == 905 else 3.0, [{"label": "COM7"}], at)
-log.on_vehicle("RTL", True, 1900.0)
 log.on_vehicle("RTL", False, 2260.0)
 orders = [order(1950.0, "Speed 25", "No answer heard. See whether the plane "
                 "does it."), order(1055.0, "Mode TAKEOFF")]
@@ -250,7 +254,7 @@ note("its figures in sixty lines at the most, the worst loss among them",
 note("a height of nothing is 0, one that is not heard is none",
      online._figures([(0.0, "12:00:00", "FBWA", {
          "height": -0.3, "speed": 0.0, "percent": None, "lost": None})], 9)[1]
-     == "12:00:00 FBWA; 0; -; 0; -; -")
+     == "12:00:00 FBWA; 0; -; 0; -; -; -; -; -")
 note("not more than Claude costs a few cents for", len(text) < 12000,
      len(text))
 text = online.what_happened(log, orders, known, 2300.0)
@@ -275,6 +279,7 @@ note("and the flight can still be reported",
 note("an hour later there is nothing to ask about the last five minutes",
      online.what_happened(log, orders, {"connected": False}, 6000.0) is None)
 log.on_vehicle("AUTO", True, 6100.0)
+log.on_vehicle("AUTO", True, 6129.0)
 text = online.flight_report(log, orders, known, 6130.0)
 note("connected to one in the air: a flight of its own, and joined",
      "armed already when MavGCS connected" in text
@@ -282,6 +287,91 @@ note("connected to one in the air: a flight of its own, and joined",
 log.link_closed(6140.0)
 log.on_vehicle("AUTO", True, 6200.0)
 note("a link lost and back is still the same flight", log.start == 6100.0)
+
+
+# ---- the review of 2026-12-30
+def flown(*told):
+    """A FlightLog with the clock of the seconds: (from, to, armed) of
+    heartbeats, one a second."""
+    log = online.FlightLog()
+    log.clock = lambda: "%02d:%02d" % divmod(int(log.at), 60)
+    for begin, end, armed in told:
+        for log.at in range(begin, end):
+            log.on_vehicle("AUTO", armed, float(log.at))
+    return log
+
+
+def flight(log, now):
+    log.at = now
+    text = online.flight_report(log, [], known, float(now))
+    return (text.split("THE FLIGHT\n")[1].split("\n")[0],
+            text.split("AS THE PLANE SAID\n")[1].split("\n\n")[0])
+
+
+log = flown((0, 5, False), (5, 65, True))
+note("still armed", flight(log, 66)[0]
+     == "armed 00:05, still armed at 01:06, 1 min 1 s", flight(log, 66)[0])
+note("not heard for four minutes: only what is known", flight(log, 304)[0]
+     == "armed 00:05, armed when last heard at 01:04, not heard since, at "
+     "least 0 min 59 s", flight(log, 304)[0])
+log.at = 303
+log.on_reading("height", 10.0, 303.0)
+note("heard again, but no heartbeat yet: what the last one said",
+     flight(log, 304)[0] == "armed 00:05, armed by its last heartbeat at "
+     "01:04, at least 0 min 59 s", flight(log, 304)[0])
+log = flown((0, 5, False), (5, 65, True))
+for log.at in range(65, 81):
+    log.on_second(3.0, [], float(log.at), heard_ago=0.4)
+note("none of its figures comes, only other messages: it is heard",
+     flight(log, 80)[0] == "armed 00:05, armed by its last heartbeat at "
+     "01:04, at least 0 min 59 s", flight(log, 80)[0])
+for log.at in range(81, 120):
+    log.on_second(3.0, [], float(log.at), heard_ago=log.at - 79.6)
+note("and then nothing at all", flight(log, 119)[0]
+     == "armed 00:05, armed by its last heartbeat at 01:04, at least 0 min "
+     "59 s", flight(log, 119)[0])
+log = flown((0, 5, False), (20, 60, True), (66, 70, False))
+note("at least: up to the last heartbeat that said armed", flight(log, 80)[0]
+     == "armed between 00:04 and 00:20 (no heartbeat), disarmed 01:06, at "
+     "least 0 min 39 s", flight(log, 80)[0])
+for said in ("Link: COM36 is already connected",
+             "Link: COM36 is the only link - Disconnect closes it"):
+    log = flown((0, 5, False))
+    log.on_text(said, 4.0)
+    text = online.what_happened(log, [], known, 5.0)
+    note("the name of the only link is not told either",
+         "COM36" not in text and said.replace("COM36", "link 1") in text,
+         [l for l in text.split("\n") if "Link" in l])
+for closed in (False, True):
+    log = flown((0, 5, False), (5, 65, True))
+    if closed:
+        log.at = 70
+        log.link_closed(70.0)
+    log.at = 299
+    log.on_reading("height", 0.0, 299.5)    # a moment before the heartbeat
+    log.at = 300
+    log.on_vehicle("AUTO", False, 300.0)
+    said, events = flight(log, 400)
+    note("disarmed while it was not heard: not at the time it was heard "
+         "again", said == "armed 00:05, disarmed between 01:04 and 05:00 (no "
+         "heartbeat), at least 0 min 59 s", said)
+    note("nor in the list", closed or "disarmed (or before: no heartbeat "
+         "since 01:04)" in events, events)
+log = flown((0, 5, False), (60, 100, True), (100, 101, False))
+note("armed while it was not heard", flight(log, 110)[0]
+     == "armed between 00:04 and 01:00 (no heartbeat), disarmed 01:40, at "
+     "least 0 min 39 s", flight(log, 110)[0])
+log = flown((0, 5, False), (5, 60, True), (60, 65, False))
+note("a flight that was heard is as it was", flight(log, 100)
+     == ("armed 00:05, disarmed 01:00, 0 min 55 s",
+         "00:00 MavGCS heard the plane: disarmed, mode AUTO\n00:05 armed\n"
+         "01:00 disarmed"), flight(log, 100))
+note("one port's name is no part of another's", [
+    clean(t, ["COM3", "COM36", "UDP a"]) for t in (
+        "Link: COM36 lost", "Link: COM3 lost", "Link: UDP a in use",
+        "COM3 and COM36")]
+    == ["Link: link 2 lost", "Link: link 1 lost", "Link: link 3 in use",
+        "link 1 and link 2"])
 many = online.FlightLog()
 many.on_vehicle("AUTO", True, 1.0)
 for i in range(2000):
@@ -290,6 +380,73 @@ text = online.flight_report(many, [], known, 30.0)
 note("a chattering plane does not make it dear",
      len(text) < 9000 and "left out)" in text and "message 1999" in text
      and "40.66" not in text, len(text))
+# A GPS that has failed says of its accuracy, or of its satellites, that they
+# are not known: that is when the pilot asks.
+for fix, satellites, hdop, words in (
+        (3, 14, 0.8, "GPS: 3D, 14 satellites, HDOP 0.8"),
+        (1, 0, -1.0, "GPS: no position, 0 satellites"),
+        (0, -1, -1.0, "GPS: no GPS"),
+        (1, -1, 9.9, "GPS: no position, HDOP 9.9")):
+    ill = ai_helper.Helper()
+    ill.on_gps(fix, satellites, hdop)
+    ill.flight.on_vehicle("AUTO", True, time.monotonic())
+    lines = [online.what_happened(ill.flight, [], known, time.monotonic()),
+             online.flight_report(ill.flight, [], known, time.monotonic()),
+             online.opinion(ill.flight, [], known, time.monotonic(), ["x"])]
+    note("the GPS as it is, in all three questions: %s" % words,
+         all(words in text.split("\n") for text in lines),
+         [l for l in lines[0].split("\n") if "GPS" in l])
+
+
+# ---- the second review, of the night of 2026-12-30
+def sensors_of(**told):
+    ill = ai_helper.Helper()
+    for name, value in told.items():
+        if name == "faulty":
+            ill.on_sensors(value, value, 0)
+        else:
+            ill.on_status({name: value})
+    return online._sensors(ill.flight, time.monotonic())[2:]
+
+
+note("the position estimate, where it knows a fixed position",
+     sensors_of(ekf_color="white", ekf_placed=True)
+     == ["position estimate (EKF): good"])
+note("without one it is not called good, however white it is",
+     sensors_of(ekf_color="white", ekf_placed=False)
+     == ["position estimate (EKF): without a fixed position now, so where "
+         "the plane is may be wrong"], sensors_of(ekf_color="white",
+                                                 ekf_placed=False))
+note("what is worse is told as ever", sensors_of(
+    ekf_color="red", ekf_placed=False) == ["position estimate (EKF): bad"])
+said = sensors_of(faulty=0x100000 | 0x2000000)
+note("a fence that is breached and a battery that is low are no faulty "
+     "sensors", said[0] == "sensors the plane calls faulty: none"
+     and said[1:] == [
+         "the plane says that the geofence is breached",
+         "the plane says that its battery is low by its own limit, or that "
+         "the battery monitor does not work"], said)
+note("a compass is, and nothing is said of those two", sensors_of(faulty=0x4)
+     == ["sensors the plane calls faulty: compass"], sensors_of(faulty=0x4))
+
+log = flown((0, 5, False), (5, 65, True))
+log.at = 70
+log.link_closed(70.0)
+for log.at in range(665, 700):
+    log.on_vehicle("AUTO", True, float(log.at))
+said = online.flight_report(log, [], known, 700.0)
+note("not heard for ten minutes, armed before and after: maybe two flights, "
+     "and it says so", "no heartbeat was heard for 10 min, from 01:04 to "
+     "11:05. It was armed before and after that. If it landed and took off "
+     "again meanwhile, these are two flights" in said,
+     said.split("THE FLIGHT\n")[1].split("\n\n")[0])
+log = flown((0, 5, False), (5, 65, True), (160, 200, True))
+note("a minute and a half is too short for that", "two flights"
+     not in online.flight_report(log, [], known, 201.0))
+log = flown((0, 5, False), (5, 65, True), (300, 310, True), (310, 320, False),
+            (320, 330, True))
+note("nor is it told of the next flight", "two flights"
+     not in online.flight_report(log, [], known, 331.0))
 
 
 print("")
@@ -349,6 +506,12 @@ note("what it cost: 1500 in and 1200 out are 3 cents",
 note("and with the others 1.5 cents and a tenth of one",
      abs(ask(online.MODELS[1]).cents() - 1.5) < 0.01
      and abs(ask(online.MODELS[2]).cents() - 0.075) < 0.001)
+note("and where the end of it was not counted", [
+    online.money(c, True) for c in (0.0, 0.99, 1.0, 1.9, 2.7, 99.9, 129.9)]
+    == ["cost not known", "cost not known", "at least 1 cent",
+        "at least 1 cent", "at least 2 cents", "at least 99 cents",
+        "at least 1.29 dollars"], [online.money(c, True) for c in (
+            0.0, 0.99, 1.0, 1.9, 2.7, 99.9, 129.9)])
 note("money in words", [online.money(c) for c in (0.0, 0.9, 1.0, 1.6, 3.2,
                                                   99.4, 120.0)]
      == ["under 1 cent", "under 1 cent", "about 1 cent", "about 2 cents",
@@ -363,13 +526,27 @@ asked = ask(cut=1)
 note("one cut off half-way is shown, and says so",
      asked.answer == "**Fine.**" and asked.note == online.CUT_OFF,
      (asked.answer, asked.note, asked.problem))
+note("what it wrote is counted at the end, and that did not come: at least",
+     asked.at_least and abs(asked.cents() - 0.604) < 1e-6, asked.cents())
+note("(of a whole one it did)", not ask().at_least
+     and not ask(stop="refusal").at_least
+     and not ask(stop="max_tokens").at_least)
 asked = ask(cut=0)
 note("cut off before a word it is no answer",
      not asked.answer and asked.problem == online.NOT_REACHED,
      asked.problem)
 asked = ask(fault=1)
 note("a fault of theirs half-way is not hidden",
-     asked.answer == "**Fine.**" and asked.note == online.CUT_OFF)
+     asked.answer == "**Fine.**" and asked.note == online.BROKE_OFF,
+     asked.note)
+note("and before a word of the answer",
+     ask(fault=0).problem == online.BUSY)
+online.Question.SILENT_S = 0.5
+asked = ask(hang=1)
+note("nothing more for so long: not 'the internet was lost'",
+     asked.answer == "**Fine.**" and asked.note == online.TOO_SLOW,
+     asked.note)
+online.Question.SILENT_S = 60.0
 asked = ask(stop="refusal")
 note("declined: nothing of it is shown",
      not asked.answer and "declined" in asked.problem, asked.problem)
@@ -450,10 +627,10 @@ print("")
 print("3. the key")
 NAME = "MavGCS test %d" % os.getpid()
 keys = online.KeyStore(NAME)
-if sys.platform == "win32":
+if sys.platform in ("win32", "darwin"):
     try:
-        note("none is there", keys.read() == "")
-        note("kept by Windows", keys.keep(KEY) and not keys._held)
+        note("none is there", keys.read() == "" and not keys.locked)
+        note("kept by the system", keys.keep(KEY) and not keys._held)
         note("and there for the next start",
              online.KeyStore(NAME).read() == KEY)
         note("another takes its place", keys.keep(KEY + "2")
@@ -462,14 +639,17 @@ if sys.platform == "win32":
         note("Remove removes it", keys.remove()
              and online.KeyStore(NAME).read() == "")
     note("and once more is no fault", keys.remove())
-    write, online._windows_write = online._windows_write, lambda *_a: False
+    own = "_mac_" if sys.platform == "darwin" else "_windows_"
+    write = getattr(online, own + "write")
+    setattr(online, own + "write", lambda *_a: False)
     note("not kept: said, and held until MavGCS closes",
          not keys.keep(KEY) and keys.read() == KEY and keys.remove())
-    online._windows_write = write
-    read, online._windows_read = online._windows_read, None
-    note("a Windows without a password store does not stop MavGCS",
-         keys.read() == "")
-    online._windows_read = read
+    setattr(online, own + "write", write)
+    read = getattr(online, own + "read")
+    setattr(online, own + "read", None)
+    note("a system without a password store does not stop MavGCS",
+         keys.read() == "" and not keys.locked)
+    setattr(online, own + "read", read)
 else:
     note("held until MavGCS closes, and said to be",
          not keys.keep(KEY) and keys.read() == KEY and not keys.lasting
@@ -477,21 +657,61 @@ else:
     note("Remove removes it", keys.remove() and keys.read() == "")
 
 
+# A Mac's Keychain, on every system: what macOS answers is made up here.
+real = (online.MACOS, online._mac_read, online._mac_write,
+        online._mac_delete)
+chain = {}
+online.MACOS = True
+online._mac_read = chain.get
+online._mac_write = lambda name, key: chain.update({name: key}) is None
+online._mac_delete = lambda name: chain.pop(name, "") is not None
+mac = online.KeyStore("made up")
+chain["made up"] = ""
+note("on a Mac the key goes to the Keychain, and is there for the next start",
+     mac.lasting and mac.keep(KEY) and not mac._held
+     and online.KeyStore("made up").read() == KEY)
+note("it says so, and that a new version asks for it once more",
+     "Keychain" in mac.where() and "new version" in mac.where(), mac.where())
+online._mac_read = lambda _name: False      # there, but not for this MavGCS
+note("one that macOS keeps from a new version is no key, and not 'none'",
+     mac.read() == "" and mac.locked)
+online._mac_read = chain.get
+note("typed again it is read again", mac.keep(KEY + "2")
+     and mac.read() == KEY + "2" and not mac.locked)
+note("and Remove removes it", mac.remove() and "made up" not in chain)
+online.sys.frozen = True
+app_entry = online._mac_entry("made up")
+del online.sys.frozen
+note("MavGCS from source has an entry of its own: macOS lets neither it nor "
+     "the app change what the other has put there",
+     app_entry == "made up" and online._mac_entry("made up") != app_entry,
+     (app_entry, online._mac_entry("made up")))
+(online.MACOS, online._mac_read, online._mac_write,
+ online._mac_delete) = real
+
+
 class Pocket(online.KeyStore):
     """For the windows: a store that is this test's own."""
 
     def __init__(self, *_a):
         super().__init__("none")
+        self.lasting = True     # on every system, as on Windows
 
     def _store(self, what, *args):
-        if what is online._windows_write:
+        if what in (online._windows_write, online._mac_write):
+            if Pocket.refused:
+                return False
             Pocket.key = args[0]
-        elif what is online._windows_delete:
+        elif what in (online._windows_delete, online._mac_delete):
+            if Pocket.refused:
+                return False
             Pocket.key = ""
-        return Pocket.key if what is online._windows_read else True
+        else:
+            return Pocket.key
+        return True
 
 
-Pocket.key = ""
+Pocket.key, Pocket.refused = "", False
 settings = {}
 claude = online.Claude(lambda: dict(settings), settings.__setitem__,
                        Pocket())
@@ -534,8 +754,34 @@ finish(claude.question)
 note("one that came to nothing is paid for, and counted",
      claude.look(time.monotonic()) is None and "declined" in claude.problem
      and claude.today() == (2, 4.5), claude.today())
+note("(so far all of it was counted)", claude.today_cost() == "about 5 cents",
+     claude.today_cost())
+stand.plan = {"cut": 1}
+claude.ask("t", "x")
+finish(claude.question)
+note("one cut off half-way: what it cost is not all known, nor what today did",
+     claude.look(time.monotonic()) is not None
+     and claude.today() == (3, 4.802)
+     and claude.today_cost() == "at least 4 cents",
+     (claude.today(), claude.today_cost()))
+stand.plan = {}
+claude.ask("t", "x")
+finish(claude.question)
+claude.look(time.monotonic())
+again = online.Claude(lambda: dict(settings), settings.__setitem__, Pocket())
+note("and so it stays for that day, also after a new start",
+     again.today() == (4, 6.302) and again.today_cost()
+     == claude.today_cost() == "at least 6 cents",
+     (again.today(), again.today_cost()))
 claude._today[0] = "2026-01-01"
-note("tomorrow it starts at nothing", claude.today() == (0, 0.0))
+note("tomorrow it starts at nothing", claude.today() == (0, 0.0)
+     and claude.today_cost() == "under 1 cent")
+claude.ask("t", "x")
+finish(claude.question)
+claude.look(time.monotonic())
+note("and nothing of the day before is left in it",
+     claude.today_cost() == "about 1 cent" or claude.today_cost()
+     == "about 2 cents", claude.today_cost())
 stand.plan = {"wait": 1.0}
 claude.ask("t", "x")
 claude.question.at -= 400.0
@@ -626,6 +872,25 @@ setup.test()
 spin(5.0, lambda: setup._test is None)
 note("Test", setup.said.text() == "The key works."
      and not claude.on and not Pocket.key, setup.said.text())
+for what, act in (
+        ("another key is typed", lambda: QTest.keyClicks(setup.key, "x")),
+        ("another Claude is chosen",
+         lambda: setup.model.setCurrentIndex(1)),
+        ("the key is removed", setup.remove)):
+    setup.key.setText(KEY)
+    stand.plan = {"wait": 0.4}
+    setup.test()
+    asking = setup._test is not None and not setup.test_btn.isEnabled()
+    act()
+    now_said = setup.said.text()
+    spin(0.9)
+    note("%s while Test asks: its answer is not taken for the new one" % what,
+         asking and setup._test is None and setup.test_btn.isEnabled()
+         and setup.said.text() == now_said
+         and "The key works" not in now_said, (asking, setup.said.text()))
+setup.model.setCurrentIndex(0)
+setup.key.setText(KEY)
+stand.plan = {}
 setup.use.setChecked(True)
 setup.take()
 note("OK: on, and the window is gone", claude.on and Pocket.key == KEY
@@ -711,6 +976,34 @@ panel.set_up_btn.click()
 panel._set_up.remove()
 note("Remove: gone, and not to be asked", not Pocket.key
      and state()[0] == "No key" and not state()[2], state())
+Pocket.key = False                      # as after a new version, on a Mac
+claude.has_key = bool(claude.keys.read())
+panel.refresh(time.monotonic())
+note("a key that macOS keeps from a new version: said why, not 'none'",
+     state()[0] == "No key" and "macOS" in state()[1]
+     and "again" in state()[1] and not state()[2], state())
+panel._set_up.close()
+panel.set_up_btn.click()
+setup = panel._set_up
+note("and it can still be removed", setup.remove_btn.isEnabled())
+Pocket.refused = True
+for mac, name in ((False, "Windows"), (True, "macOS")):
+    was, online.MACOS = online.MACOS, mac
+    setup.remove()
+    note("not removed: said, by the name of the system (%s)" % name,
+         setup.said.text() == name + " did not remove the key.",
+         setup.said.text())
+    setup.use.setChecked(True)
+    setup.key.setText(KEY)
+    setup.take()
+    note("not kept: said as well (%s)" % name, setup.isVisible()
+         and setup.said.text().startswith(name + " did not keep the key."),
+         setup.said.text())
+    claude.keys._held = ""
+    online.MACOS = was
+Pocket.key, Pocket.refused = "", False
+setup.remove()
+setup.close()
 note("Enter presses nothing in any of them", not any(
     b.autoDefault() or b.isDefault() for each in (
         window, answer, panel._sent, panel._set_up)
@@ -719,6 +1012,128 @@ window.shut()
 note("closing MavGCS closes them all", not any(
     each.isVisible() for each in (window, answer, panel._sent,
                                   panel._set_up)))
+
+
+helper = ai_helper.Helper()
+claude = online.Claude(lambda: {}, lambda *_a: None, Pocket())
+claude.set_up(True, online.MODELS[0], KEY)
+look = {"connected": True, "heard_ago": 0.1, "rates": (4.0, 2.0, False),
+        "adsb": "off", "lat": None, "lon": None, "amsl": None}
+window = ai_helper.HelperWindow(helper, lambda: look, None, claude)
+window.show()
+panel = window.claude
+panel.what_btn.click()
+note("nothing heard yet: said", "Nothing was heard" in state()[1], state())
+helper.on_vehicle("LOITER", False)
+note("and gone once the plane is heard", state()[0] == "Ready", state())
+panel.flight_btn.click()
+note("no flight yet: said, and it stays while that is so",
+     "No flight yet" in state()[1] and "No flight yet" in state()[1])
+helper.on_vehicle("TAKEOFF", True)
+note("and gone once it is armed", state()[0] == "Ready", state())
+for i in range(4):
+    helper.on_stats({"rx_mps": 30.0, "loss_pct": 0.0, "heard_ago": 0.1})
+told = panel.text_for("What happened?", time.monotonic())
+note("the loss, while it is heard", "messages lost now 0 %" in told)
+look["heard_ago"] = 5.2
+told = panel.text_for("What happened?", time.monotonic())
+note("silent: no figure of now", "messages lost now" not in told
+     and "last message 5.2 s ago" in told)
+helper.flight.figures.clear()
+helper.on_stats({"rx_mps": 1.0, "loss_pct": 0.0, "heard_ago": 5.2})
+note("nor in the list of figures",
+     helper.flight.figures[-1][3]["lost"] is None)
+look["heard_ago"] = 0.1
+screen = helper.screen
+for reduced, taken, asked, said in (
+        (False, None, None, "normal"),
+        (True, True, 1.0, "reduced by the pilot"),
+        (True, None, 1.0, "the pilot asked for less, not known yet whether "
+         "the plane does so"),
+        (True, False, 1.0, "the pilot asked for less, but the plane still "
+         "sends more"),
+        (False, None, 1.0, "the pilot asked for the normal again, not known "
+         "yet whether the plane does so"),
+        (False, False, 1.0, "the pilot asked for the normal again, but the "
+         "plane still sends less"),
+        (False, True, 1.0, "normal")):
+    screen.reduced, screen.taken, screen.asked_at = reduced, taken, asked
+    told = panel.text_for("What happened?", time.monotonic())
+    note("screen data: %s" % said, "\nscreen data: %s\n" % said in told,
+         [l for l in told.split("\n") if "screen data" in l])
+screen.reset()
+window.close()
+stand.plan = {"wait": 0.5}
+panel.ask(windows.WHAT)     # as the Battery window does, still open then
+note("asked with the AI Helper closed already: the answer opens too",
+     spin(6.0, lambda: panel._answer is not None
+          and panel._answer.isVisible()) and not window.isVisible())
+spin(1.5)
+note("and it rests again", not window._timer.isActive())
+if panel._answer is not None:
+    panel._answer.close()
+window.show()
+stand.plan = {"wait": 1.0}
+panel.what_btn.click()
+window.close()
+note("the AI Helper closed while Claude is asked: the answer opens",
+     spin(6.0, lambda: panel._answer is not None
+          and panel._answer.isVisible()) and not window.isVisible())
+spin(1.5)
+note("and then it rests", not window._timer.isActive())
+panel._answer.close()
+window.show()
+note("opened again it goes on", window._timer.isActive())
+window.close()
+note("closed with nothing asked it rests at once",
+     not window._timer.isActive())
+window.show()
+panel.open_set_up()
+setup = panel._set_up
+# (The screen that is made up for a test is lower than this window.)
+setup.screen = lambda: types.SimpleNamespace(
+    availableGeometry=lambda: QRect(0, 0, 2000, 2000))
+room = 1960
+for lines in (1, 3, 1, 2):
+    setup.tell("A sentence that is as long as this line is. " * 2 * lines)
+    needed = min(room, max(setup.outer.totalHeightForWidth(setup.width()),
+                           setup.outer.totalMinimumSize().height()))
+    said = setup.said
+    spin(0.05)
+    note("another line under the key: as high as it needs, at once",
+         setup.height() == min(room, max(
+             setup.outer.totalHeightForWidth(setup.width()),
+             setup.outer.totalMinimumSize().height()))
+         and (setup.height() == room
+              or said.height() >= said.heightForWidth(said.width())),
+         (lines, setup.height(), needed, said.height(),
+          said.heightForWidth(said.width())))
+setup.tell("")
+del setup.screen
+costs = []
+for i in range(3):
+    setup.model.setCurrentIndex(i)
+    costs.append(setup.cost.text().split("\n")[1])
+note("only those are called cheaper that are", costs == [
+    "Cheaper: Sonnet 5.6 (about half), Haiku 5.5 (under 1 cent).",
+    "Cheaper: Haiku 5.5 (under 1 cent).", "This is the cheapest."], costs)
+table = [l for l in setup.findChildren(QLabel) if "Never sent" in l.text()][0]
+
+
+def whole():
+    """Or as much of it as there is screen: letters are larger elsewhere."""
+    spin(0.1)
+    return setup.width() == 440 and (
+        table.height() >= table.heightForWidth(table.width())
+        or setup.height() == setup.screen().availableGeometry().height() - 40)
+
+
+note("Set up shows all of its list", whole(),
+     (table.height(), table.heightForWidth(table.width()), setup.height()))
+setup.tell("Asking whether the key works. This costs nothing.")
+note("also with a line under the key", whole(),
+     (table.height(), table.heightForWidth(table.width()), setup.height()))
+window.shut()
 
 
 print("")
@@ -809,6 +1224,22 @@ note("nor the key, or a parameter", KEY not in told
      and "FENCE" not in told and "BATT_" not in told)
 note("the key is in no setting", KEY not in json.dumps(settings)
      and settings["claude_on"] is True, settings)
+# The GPS fails: MAVLink's "not known" for its accuracy and satellites.
+plane.say(M.MAVLink_gps_raw_int_message(
+    0, 1, 0, 0, 0, 65535, 65535, 65535, 65535, 255))
+spin(1.0, lambda: w._helper.flight.reading("fix") is not None)
+for title, press in (("What happened?", panel.what_btn),
+                     ("Flight report", panel.flight_btn)):
+    stand.plan, asked = {}, len(stand.heard)
+    press.click()
+    spin(5.0, lambda: panel.claude.question is None)
+    note("with the GPS gone, %s is still asked" % title,
+         len(stand.heard) == asked + 1 and b"GPS: no position"
+         in stand.heard[-1][3] and w._helper.fault == "",
+         (panel.line.text(), w._helper.fault))
+panel.show_example(online.MODELS[0])
+note("and the example of what is sent still opens",
+     panel._sent is not None and panel._sent.isVisible())
 stand.plan = {"wait": 5.0}
 panel.what_btn.click()
 spin(0.3)

@@ -595,6 +595,8 @@ class MavlinkLink(QThread):
     # One of that list, heard since with another value: the loiter radius,
     # terrain following, or a change made by another ground station.
     param_changed = Signal(str, float)
+    # One that ask_settings has asked for, as the aircraft says it.
+    setting_read = Signal(str, float)
     # (written so far, how many were asked for)
     param_write_progress = Signal(int, int)
     # {name: (asked, got_back_or_None)} once every write has been
@@ -841,6 +843,7 @@ class MavlinkLink(QThread):
         # {battery id: [reports heard, has a current sensor]}
         self._batteries = {}
         self._battery_states = {}       # id -> (charge state, when)
+        self._settings_asked = frozenset()  # by ask_settings
         # Reads made on connecting and still unanswered: _ask_limits_again.
         self._limits_tries = 0
         self._limits_next = 0.0
@@ -863,6 +866,8 @@ class MavlinkLink(QThread):
         self._heard_armed = False
         # The aircraft's clock, which only a restart sets back.
         self._boot_ms = None
+        self.restarts = 0               # of the aircraft, for the AI Helper
+        self.mission_over = False       # by its own word, for the same
         # Whether the window was last told CONNECTED. See _tell_carried.
         self._said_connected = False
         self._home_lon = None
@@ -1016,6 +1021,7 @@ class MavlinkLink(QThread):
         # When the aircraft last sent anything, and since when it has not,
         # once that has been said.
         self._heard_at = 0.0
+        self._heard_mono = None         # the same, for heard_ago
         self._silent_since = None
         # Kept so a failed upload can be tried again without making
         # the pilot draw the whole thing a second time.
@@ -1181,6 +1187,7 @@ class MavlinkLink(QThread):
             self.master.target_component = hb.get_srcComponent()
             self._vehicle_heard = True
             self._vehicle_hb_at = self._heard_at = time.time()
+            self._heard_mono = time.monotonic()
             # Before anything is asked: connected to in the air, it is armed
             # already, and the balance check's one write is for the ground.
             self._heard_armed = bool(
@@ -1384,8 +1391,9 @@ class MavlinkLink(QThread):
                     "is switched off by this.")
                 self._apply_fence_enabled(True)
 
-            if (self._stats_at is None
-                    or now - self._stats_at >= self.LINK_STATS_INTERVAL_S):
+            # (Below 0: the PC's clock was set back.)
+            if (self._stats_at is None or not 0.0 <= now - self._stats_at
+                    < self.LINK_STATS_INTERVAL_S):
                 self._emit_link_stats(now)
 
             if self._param_writes:
@@ -1488,6 +1496,7 @@ class MavlinkLink(QThread):
                     # Or from itself, under a new number. Not from one that
                     # is certainly another aircraft (None).
                     self._heard_at = time.time()
+                    self._heard_mono = time.monotonic()
 
             if mtype == "FILE_TRANSFER_PROTOCOL":
                 # Belongs to the parameter transfer and to nothing else.
@@ -1999,6 +2008,8 @@ class MavlinkLink(QThread):
                     self._on_param_write_echo(name, msg.param_value)
                 if self._terrain_upload is not None:
                     self._terrain_upload.on_param(name, msg.param_value)
+                if name in self._settings_asked:
+                    self.setting_read.emit(name, float(msg.param_value))
                 if name == "WP_LOITER_RAD":
                     self.command_feedback.emit(
                         f"Loiter radius now {msg.param_value:.0f} m"
@@ -2214,7 +2225,11 @@ class MavlinkLink(QThread):
                     ekf_color = "yellow"
                 else:
                     ekf_color = "white"
-                self.status_update.emit({"ekf_color": ekf_color})
+                self.status_update.emit({
+                    "ekf_color": ekf_color,
+                    # For the AI Helper: whether it knows a fixed position.
+                    "ekf_placed": bool(msg.flags & mavutil.mavlink
+                                       .EKF_POS_HORIZ_ABS)})
 
             elif mtype == "VIBRATION":
                 # Ported from Mission Planner's HUD.cs: > 30 -> yellow,
@@ -2251,6 +2266,8 @@ class MavlinkLink(QThread):
                 # subtraction, since it owns the list.
                 self.mission_current_update.emit(int(msg.seq))
                 self._note_mission_item(int(msg.seq))
+                # MISSION_STATE_COMPLETE; 0 from one that does not say.
+                self.mission_over = getattr(msg, "mission_state", 0) == 5
 
             elif mtype == "RANGEFINDER":
                 self.status_update.emit({"rangefinder_m": f"{msg.distance:.2f}"})
@@ -2526,6 +2543,22 @@ class MavlinkLink(QThread):
             return
         self._ask_screen_data_here()
 
+    def ask_settings(self, names):
+        """Read these settings, for the AI Helper: the cruise speed and
+        when the aircraft warns of its battery. Only ever read, never set.
+        The answers come as setting_read, and any later change of them."""
+        if self.master is None:
+            return
+        self._settings_asked = self._settings_asked.union(names)
+        try:
+            with self._send_lock:
+                for name in names:
+                    self.master.mav.param_request_read_send(
+                        self.master.target_system,
+                        self.master.target_component, name.encode(), -1)
+        except Exception:
+            pass        # seen to: the helper asks again, a few times
+
     def _ask_screen_data_here(self):
         """ask_screen_data, on whichever link self.master is."""
         if self.master is None:
@@ -2543,7 +2576,9 @@ class MavlinkLink(QThread):
 
     def heard_ago(self):
         """Seconds since the aircraft was last heard, None if it never was."""
-        return time.time() - self._heard_at if self._heard_at else None
+        # By a clock that nobody sets, as the PC's own can be in flight.
+        at = self._heard_mono
+        return None if at is None else time.monotonic() - at
 
     # ------------------------------------------------------------------
     # Several links to the one aircraft.
@@ -3156,6 +3191,7 @@ class MavlinkLink(QThread):
         before, self._boot_ms = self._boot_ms, msg.time_boot_ms
         if before is None or msg.time_boot_ms + self.BOOT_CLOCK_BACK_MS >= before:
             return
+        self.restarts += 1
         now = time.time()
         for link in self._links:
             # Those not heard get theirs as they come back.
@@ -3481,6 +3517,7 @@ class MavlinkLink(QThread):
             # Drawn for one link only, opened again after a break. Each of
             # several says for itself that it is lost.
             "silent_s": self._note_silence(now) if len(out) == 1 else 0.0,
+            "heard_ago": self.heard_ago(),
         })
 
     def apply_stream_rates(self):
@@ -5328,17 +5365,19 @@ class MavlinkLink(QThread):
         there is no gap in the numbers to count. The radio itself may well
         go on talking, so this goes by the aircraft's own messages.
         """
-        silent = now - self._heard_at
+        # The longer of the two: the PC's clock can be set back meanwhile.
+        silent = max(now - self._heard_at, self.heard_ago() or 0.0)
         if not self._said_connected or silent < self.SILENT_AFTER_S:
             if self._silent_since is not None:
                 if self._said_connected:
                     self.status_text_update.emit(
                         "Data from the aircraft is back after %.0f s"
-                        % (self._heard_at - self._silent_since), 6)
+                        % max(self._heard_at - self._silent_since[0],
+                              self._heard_mono - self._silent_since[1]), 6)
                 self._silent_since = None
             return 0.0
         if self._silent_since is None:
-            self._silent_since = self._heard_at
+            self._silent_since = self._heard_at, self._heard_mono
             self.status_text_update.emit(
                 "No data from the aircraft for %.0f s - what is shown is the "
                 "last it sent" % silent, 4)
@@ -5396,6 +5435,7 @@ class MavlinkLink(QThread):
             "loss_pct": (100.0 * lost / arrived) if arrived else 0.0,
             "errors": errors,
             "silent_s": self._note_silence(now),
+            "heard_ago": self.heard_ago(),
         })
 
     def param_read_blocked(self):

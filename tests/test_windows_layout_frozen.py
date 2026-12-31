@@ -156,6 +156,13 @@ def own_paint(w):
     if "WebEngine" in cls.__name__ or any(
             "WebEngine" in b.__name__ for b in cls.__mro__):
         return ""
+    # Nor the surface the browser draws on, its only child: the same page
+    # as a widget of its own. On GitHub it had painted a frame of the
+    # hidden 3D view by now in one of the two renders, and not in the
+    # other: "repainted", with 0 pixels of the window changed. Anything
+    # else that is put on a web view is still looked at.
+    if w.inherits("QQuickWidget"):
+        return ""
     if w.width() <= 0 or w.height() <= 0:
         return ""
     try:

@@ -10,18 +10,28 @@ import re
 import time
 import traceback
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPlainTextEdit, QPushButton, QScrollArea,
-                               QVBoxLayout)
+                               QVBoxLayout, QWidget)
 
 import claude_online as online
 
 GREEN, AMBER, RED, GREY = "#7ddc7d", "#e6a23c", "#ff8080", "#9aa4ad"
 AS_BEFORE = " Everything else works as before."
 WHAT, FLIGHT = "What happened?", "Flight report"
+OPINION = "Weather and battery"         # its button is in those two windows
 
+SCROLL = """
+    QScrollBar:vertical { background: transparent; width: 9px; margin: 0; }
+    QScrollBar::handle:vertical { background: #6b7178; border-radius: 3px;
+        min-height: 24px; margin: 0 1px 0 2px; }
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+        height: 0; }
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+        background: transparent; }
+"""
 STYLE = """
     QCheckBox { color: #e6e6e6; font-size: 12px; }
     QLineEdit, QComboBox { background: #2b2d31; color: #e6e6e6;
@@ -33,14 +43,7 @@ STYLE = """
         border: 1px solid #3a3d42; border-radius: 6px;
         font-family: Consolas, Menlo, monospace; font-size: 11px;
         padding: 6px; }
-    QScrollBar:vertical { background: transparent; width: 9px; margin: 0; }
-    QScrollBar::handle:vertical { background: #6b7178; border-radius: 3px;
-        min-height: 24px; margin: 0 1px 0 2px; }
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-        height: 0; }
-    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-        background: transparent; }
-"""
+""" + SCROLL
 
 
 def panel(outer, title, stretch=0):
@@ -109,6 +112,8 @@ class ClaudePanel:
         self._look = look
         self._answer = self._sent = self._set_up = None
         self._says = ""         # why a press did not lead to a question
+        self._nothing = None    # which: there was nothing to tell of it
+        self.asked = lambda: None       # a question has gone out
         inside = panel(outer, "Claude")
         self.state = QLabel()
         inside.itemAt(0).layout().addWidget(self.state)
@@ -130,35 +135,55 @@ class ClaudePanel:
         """What would be sent, or None if there is nothing to tell."""
         helper = self._helper
         known = dict(self._look())
-        known["lost"] = helper.quality.lost(now)
+        heard = known.get("heard_ago")
+        known["lost"] = (
+            None if heard is None or heard >= helper.quality.SILENT_S
+            else helper.quality.lost(now))
         known["links"] = helper.quality.links
-        known["reduced"] = helper.screen.reduced
+        known["screen_data"] = helper.screen.told()
+        asked = (helper.flight, helper.log.orders, known, now)
+        if title == OPINION:
+            return online.opinion(*asked, helper.watch.told(now))
         build = (online.what_happened if title == WHAT
                  else online.flight_report)
-        return build(helper.flight, helper.log.orders, known, now)
+        return build(*asked)
 
     def ask(self, title):
         now = time.monotonic()
-        self._says = ""
+        self._says, self._nothing = "", None
         try:
             text = self.text_for(title, now)
             if text is not None:
                 self.claude.ask(title, text)
+                self.asked()
         except Exception as fault:
             traceback.print_exc()
             self._says = ("MavGCS had a fault (%s), so Claude was not asked."
                           % type(fault).__name__)
         else:
             if text is None:
+                self._nothing = title
                 self._says = (
                     "Nothing was heard of a plane in the last 5 minutes."
-                    if title == WHAT else "No flight yet: the plane was not "
-                    "armed since MavGCS was opened.")
+                    if title != FLIGHT else "No flight yet: the plane was "
+                    "not armed since MavGCS was opened.")
         self.refresh(now)
+
+    def ready(self):
+        claude = self.claude
+        return claude.on and claude.has_key and claude.question is None
+
+    def trouble(self):
+        """Why the last question brought no answer, or ""."""
+        return self._says or (
+            self.claude.problem and self.claude.problem + AS_BEFORE)
 
     def refresh(self, now):
         """Once a second, while the window is open."""
         claude = self.claude
+        if (self._nothing is not None
+                and self.text_for(self._nothing, now) is not None):
+            self._says, self._nothing = "", None    # not true any more
         answered = claude.look(now)
         if answered is not None:
             self.show_answer(answered)
@@ -171,7 +196,9 @@ class ClaudePanel:
             line = "Claude is reading what happened. Fly on as usual."
         elif not claude.has_key:
             state, colour = "No key", AMBER
-            line = "Claude needs your own API key. Type it in under Set up."
+            line = ("macOS does not let this MavGCS read your key. Type it "
+                    "again under Set up." if claude.keys.locked else
+                    "Claude needs your own API key. Type it in under Set up.")
         elif self._says:
             state, colour, line = "Not asked", AMBER, self._says
         elif claude.problem:
@@ -184,11 +211,11 @@ class ClaudePanel:
             if cents:
                 line += " Today: %d answer%s, %s." % (
                     answers, "" if answers == 1 else "s",
-                    online.money(cents))
+                    claude.today_cost())
         self.state.setText(state)
         self.state.setStyleSheet("font-weight: bold; color: %s;" % colour)
         self.line.setText(line)
-        ready = claude.on and claude.has_key and asked is None
+        ready = self.ready()
         self.what_btn.setEnabled(ready)
         self.flight_btn.setEnabled(ready)
 
@@ -210,7 +237,7 @@ class ClaudePanel:
         if self._set_up is None or not self._set_up.isVisible():
             self._set_up = SetUpWindow(self._window, self.claude,
                                        self.show_example, self._changed)
-        self._says = ""
+        self._says, self._nothing = "", None
         appear(self._set_up, self._window)
         self._set_up.activateWindow()
 
@@ -250,15 +277,77 @@ def appear(window, over):
     window.raise_()
 
 
+def free_height(window):
+    """How high a window can be here: the screen without the taskbar, and
+    without a title bar."""
+    return window.screen().availableGeometry().height() - 40
+
+
+class Page(QScrollArea):
+    """All that is in a window. Where the screen is too low for it - 1080
+    lines at 175 % are 570 - it is scrolled; else there is nothing to see of
+    this. `hold`: the window is not made lower than what is in it."""
+
+    def __init__(self, window, hold=True):
+        super().__init__(window)
+        self._window, self._hold = window, hold
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        self.outer = QVBoxLayout(inner)
+        self.outer.setContentsMargins(10, 10, 10, 10)
+        self.outer.setSpacing(8)
+        self.setWidget(inner)
+        inner.installEventFilter(self)
+        whole = QVBoxLayout(window)
+        whole.setContentsMargins(0, 0, 0, 0)
+        whole.addWidget(self)
+
+    def _need(self, wide):
+        return max(self.outer.totalMinimumHeightForWidth(wide),
+                   self.outer.totalMinimumSize().height())
+
+    def fit(self):
+        if self._hold:
+            self._window.setMinimumHeight(min(
+                self._need(self._window.width()), free_height(self._window)))
+        view = self.viewport().size()
+        self.widget().resize(view.width(), max(view.height(),
+                                               self._need(view.width())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
+
+    def scrolls(self):
+        """Then a wheel moves the page, never a box that it slides under."""
+        return self.verticalScrollBar().maximum() > 0
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.LayoutRequest:
+            self.fit()          # something in it is higher now, or lower
+        elif event.type() == QEvent.Type.Wheel and self.scrolls() and (
+                isinstance(watched, QComboBox)):
+            event.ignore()
+            return True
+        return False
+
+
 class Child(QDialog):
     """A window of the AI Helper. It has its looks from there."""
 
-    def __init__(self, parent, title):
+    def __init__(self, parent, title, page=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setStyleSheet(STYLE)
+        if page is not None:
+            self.page = Page(self, page == "hold")
+            self.outer = self.page.outer
+            return
         self.outer = QVBoxLayout(self)
         self.outer.setContentsMargins(10, 10, 10, 10)
         self.outer.setSpacing(8)
@@ -309,17 +398,22 @@ class AnswerWindow(Child):
         self.note.setVisible(bool(answered.note))
         self.asked.setText("Asked %s  -  %s  -  %s" % (
             answered.clock, answered.answered_by.name,
-            online.money(answered.cents())))
+            online.money(answered.cents(), answered.at_least)))
         self.scroll.verticalScrollBar().setValue(0)
         if not self.isVisible():
             # As high as the answer needs. A long one is scrolled.
-            high = self.text.heightForWidth(self.WIDE - 56) + 8
-            self.scroll.setMinimumHeight(min(high, self.HIGH))
+            high = min(self.text.heightForWidth(self.WIDE - 56) + 8,
+                       self.HIGH)
+            self.scroll.setMinimumHeight(high)
             self.outer.invalidate()
-            self.resize(self.WIDE, max(
+            high = min(free_height(self), max(
                 self.outer.totalMinimumHeightForWidth(self.WIDE),
                 self.outer.totalMinimumSize().height()))
             self.scroll.setMinimumHeight(60)
+            # Or the panel around it goes on holding the window as high.
+            self.scroll.parentWidget().layout().activate()
+            self.outer.activate()
+            self.resize(self.WIDE, high)
 
     def copy(self):
         answered = self._answered
@@ -348,7 +442,8 @@ class SentWindow(Child):
         row.addStretch(1)
         row.addWidget(button("Close", self.close))
         self.outer.addLayout(row)
-        self.resize(self.sizeHint())
+        self.resize(self.sizeHint().boundedTo(
+            QSize(10000, free_height(self))))
 
     def tell(self, text, heading):
         self.head.setText(heading)
@@ -360,7 +455,7 @@ class SetUpWindow(Child):
     KEPT = "\u25cf" * 22        # a key is there; it is never shown again
 
     def __init__(self, parent, claude, show_example, changed):
-        super().__init__(parent, "Set up Claude")
+        super().__init__(parent, "Set up Claude", "hold")
         self.setFixedWidth(440)
         self._claude = claude
         self._changed = changed
@@ -378,7 +473,7 @@ class SetUpWindow(Child):
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.key.setMaxLength(400)
-        self.key.textEdited.connect(lambda: self.tell(""))
+        self.key.textEdited.connect(self._edited)
         self.test_btn = button("Test", self.test)
         self.remove_btn = button("Remove", self.remove)
         row.addWidget(self.key, 1)
@@ -395,8 +490,11 @@ class SetUpWindow(Child):
         self.model = QComboBox()
         for model in online.MODELS:
             self.model.addItem("%s - %s" % (model.name, model.said), model.id)
+        self.model.installEventFilter(self.page)
         self.model.setCurrentIndex(online.MODELS.index(claude.model))
         self.model.currentIndexChanged.connect(self._show_cost)
+        self.model.currentIndexChanged.connect(
+            lambda: self._test and self._edited())
         inside.addWidget(self.model)
         self.cost = words(small=True)
         inside.addWidget(self.cost)
@@ -412,9 +510,11 @@ class SetUpWindow(Child):
                           ("your commands and their results",
                            "your name or email"),
                           ("the plane's own messages",
-                           "parameters, video, map"),
-                          ("mode, height, speed, battery,<br>distance from "
-                           "home", "aircraft nearby")))
+                           "video, map, aircraft nearby"),
+                          ("mode, height, speed, battery, wind,<br>sensors, "
+                           "distance from home", "any other parameters"),
+                          ("for Weather and battery: the forecast,<br>cruise "
+                           "speed, battery warning settings", "&nbsp;")))
             + "</table>", rich=True))
 
         row = QHBoxLayout()
@@ -439,21 +539,41 @@ class SetUpWindow(Child):
 
     def _show_cost(self):
         model = self._chosen()
-        self.cost.setText(
-            "%s %s.  %s: %s.\nCheaper: Sonnet 5.6 (about half), Haiku 5.5 "
-            "(under 1 cent)." % (WHAT, model.what, FLIGHT, model.flight))
+        cheaper = ["Sonnet 5.6 (about half)", "Haiku 5.5 (under 1 cent)"][
+            self.model.currentIndex():]
+        self.cost.setText("%s %s.  %s: %s.\n%s." % (
+            WHAT, model.what, FLIGHT, model.flight,
+            "Cheaper: " + ", ".join(cheaper) if cheaper
+            else "This is the cheapest"))
 
     def _show_key(self):
         kept = self._claude.has_key
         self.key.setPlaceholderText(self.KEPT if kept
                                     else "Type or paste your key here")
-        self.remove_btn.setEnabled(kept)
+        self.remove_btn.setEnabled(kept or self._claude.keys.locked)
 
     def tell(self, text, colour=AMBER):
         self.said.setText(text)
         self.said.setStyleSheet("color: %s;" % colour)
         self.said.setVisible(bool(text))
-        self.adjustSize()
+        self._fit()
+
+    def _fit(self):
+        """As high as what is in it. adjustSize() stops at two thirds of the
+        screen, and took the rest from the list at the bottom."""
+        # The panel that the line is in goes by the text before, until then.
+        self.said.parentWidget().layout().activate()
+        self.outer.invalidate()
+        self.outer.activate()
+        self.page.fit()
+        self.resize(self.width(), min(
+            max(self.outer.totalHeightForWidth(self.width()),
+                self.outer.totalMinimumSize().height()),
+            free_height(self)))
+
+    def showEvent(self, event):
+        self._fit()             # only now its letters are as they are drawn
+        super().showEvent(event)
 
     def _typed(self):
         """The key in the field; None if it is no key; "" if it is empty."""
@@ -475,21 +595,30 @@ class SetUpWindow(Child):
         self._test = online.KeyTest(key, self._chosen())
         self._timer.start()
 
+    def _edited(self):
+        """What was said, and what is being asked, is of another key."""
+        self._forget_test()
+        self.tell("")
+
+    def _forget_test(self):
+        self._timer.stop()
+        self._test = None
+        self.test_btn.setEnabled(True)
+
     def _look_at_test(self):
         test = self._test
         if test is None or not test.done:
             return
-        self._timer.stop()
-        self._test = None
-        self.test_btn.setEnabled(True)
+        self._forget_test()
         self.tell(test.said, GREEN if test.good else AMBER)
 
     def remove(self):
+        self._forget_test()
         gone = self._claude.remove_key()
         self.key.clear()
         self._show_key()
         self.tell("The key is removed from this computer." if gone else
-                  "Windows did not remove the key.",
+                  online.system() + " did not remove the key.",
                   GREEN if gone else RED)
         self._changed()
 
@@ -507,8 +636,8 @@ class SetUpWindow(Child):
         self._changed()
         if not kept:
             self._show_key()
-            self.tell("Windows did not keep the key. It works until MavGCS "
-                      "is closed.")
+            self.tell(online.system() + " did not keep the key. It works "
+                      "until MavGCS is closed.")
             return
         self.close()
 

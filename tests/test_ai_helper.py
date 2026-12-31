@@ -40,8 +40,9 @@ def no_network(*_a, **_k):
 
 urllib.request.urlopen = no_network
 
-from PySide6.QtCore import QEventLoop, Qt
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtCore import QEventLoop, QPoint, QPointF, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
 
 import adsb_provider
 import ai_helper
@@ -51,6 +52,7 @@ import fpv_view
 import main as app_main
 import map_view
 import mavlink_link
+import multilink
 from ai_helper import BAD, OK, WAIT, WARN
 from scripted_plane import AUTO, LOITER, M, Plane
 
@@ -223,6 +225,65 @@ log.hear("The aircraft refused AUTOLAND (MAV_RESULT_FAILED).", 1.5)
 note("a refusal is a refusal",
      last(log)[1:] == (BAD, "Refused by the plane"), last(log))
 
+# ---- the review of 2026-12-30
+log = fresh("FBWA")
+log.hear("Requested mode change: RTL", 1.0)
+log.hear("Requested mode change: LOITER", 1.2)
+log.hear("Mode changed to RTL - not repeating LOITER", 1.3)
+log.on_vehicle("RTL", True, 1.3)
+note("corrected quickly: first the plane says the mode before", last(log)
+     == ("Mode LOITER", WARN, "The plane went to RTL instead"), last(log))
+log.on_vehicle("LOITER", True, 1.5)
+note("and then the one that was ordered", last(log)[1:]
+     == (OK, "Confirmed by the plane"), last(log))
+log = fresh("FBWA")
+log.hear("Requested mode change: LOITER", 1.0)
+log.hear("Mode changed to RTL - not repeating LOITER", 2.0)
+log.on_vehicle("RTL", True, 2.0)
+log.tick(12.5)
+log.on_vehicle("LOITER", True, 60.0)
+note("in it a minute later is no answer to that press", last(log)[1] == WARN,
+     last(log))
+log = fresh("LOITER")
+log.hear("Uploading 3-waypoint mission...", 1.0)
+log.hear("Mission uploaded (3 waypoints) - starting AUTO", 4.0)
+log.hear("ACK: MAV_CMD_DO_SET_MODE -> MAV_RESULT_FAILED", 4.3)
+note("the AUTO after an upload refused: it says so",
+     last(log) == ("Mode AUTO", BAD, "Refused by the plane"), last(log))
+for second in range(1, 25):
+    log.on_vehicle("LOITER", True, 100.0 + second)
+    log.tick(100.0 + second)
+log.on_vehicle("AUTO", True, 130.0)
+note("and that stands, also where the plane goes to AUTO much later",
+     last(log)[1] == BAD, last(log))
+log = fresh("LOITER")
+log.hear("Uploading 3-waypoint mission...", 1.0)
+log.hear("Requested mode change: AUTOLAND", 2.0)
+log.hear("ACK: MAV_CMD_DO_SET_MODE -> MAV_RESULT_FAILED", 4.0)
+log.hear("The aircraft refused AUTOLAND (MAV_RESULT_FAILED).", 4.0)
+log.hear("Mission uploaded (3 waypoints) - starting AUTO", 4.5)
+log.hear("ACK: MAV_CMD_DO_SET_MODE -> MAV_RESULT_FAILED", 5.5)
+log.hear("ACK: MAV_CMD_DO_SET_MODE -> MAV_RESULT_ACCEPTED", 6.5)
+log.on_vehicle("AUTO", True, 7.0)
+note("a late refusal of the mode before it: the plane is in AUTO, and it is "
+     "confirmed", last(log) == ("Mode AUTO", OK, "Confirmed by the plane"),
+     last(log))
+log = fresh("LOITER")
+log.hear("Starting AUTO", 4.0)
+log.hear("ACK: MAV_CMD_DO_SET_MODE -> MAV_RESULT_ACCEPTED", 4.3)
+note("taken, the heartbeat has the word as ever", last(log)[1] == WAIT)
+log.on_vehicle("AUTO", True, 5.0)
+note("and says it", last(log)[1] == OK)
+log = fresh("LOITER")
+log.hear("Requested mode change: AUTO", 1.0)
+log.hear("ACK: MAV_CMD_DO_SET_MODE -> MAV_RESULT_FAILED", 1.3)
+note("of a button the link says it itself, and may ask again",
+     last(log)[1] == WAIT, last(log))
+log.hear("Starting AUTO", 2.0)
+log.hear("ACK: MAV_CMD_DO_SET_MODE -> MAV_RESULT_FAILED", 2.3)
+note("the same waiting already by the button: as of the button",
+     last(log)[1] == WAIT and len(log.orders) == 1, last(log))
+
 log = fresh()
 log.hear("Requested speed change: 15.0 m/s", 1.0)
 log.hear("Requested speed change: 18.0 m/s", 1.5)
@@ -281,6 +342,170 @@ log.hear("Loiter radius now 80 m", 6.4)
 note("the one asked for is", last(log)[1] == OK)
 log.hear("Loiter radius now 120 m", 9.0)
 note("a reading nobody asked for is no command", len(log.orders) == 4)
+
+# ---- the second review, of the night of 2026-12-30
+LOST = ("Mode change to %s was not acknowledged - too much of the link is "
+        "being lost. Press it again.")
+log = fresh("LOITER")
+log.hear("Requested mode change: RTL", 1.0)
+log.hear(LOST % "RTL", 11.0)
+log.on_vehicle("RTL", True, 14.0)
+note("an RTL given up, and then heard to be flown: confirmed", last(log)[1:]
+     == (OK, "Confirmed by the plane"), last(log))
+for heard, what in ((True, "and the plane was heard in LOITER since"),
+                    (False, "and nothing was heard of it for minutes")):
+    log = fresh("LOITER")
+    log.hear("Requested mode change: RTL", 1.0)
+    log.hear(LOST % "RTL", 11.0)
+    if heard:
+        log.on_vehicle("LOITER", True, 12.0)
+        log.on_vehicle("LOITER", True, 21.5)
+    log.on_vehicle("RTL", True, 40.0 if heard else 72.0)
+    note("an RTL that was lost, %s: that it goes home later was not this"
+         % what, last(log)[1] == WARN, last(log))
+log = fresh("LOITER")
+log.hear("Requested mode change: RTL", 1.0)
+log.hear(LOST % "RTL", 11.0)
+log.on_vehicle("LOITER", True, 11.5)
+log.on_vehicle("RTL", True, 13.0)
+note("a heartbeat in the old mode just after is only a late one",
+     last(log)[1] == OK, last(log))
+log = fresh(armed=True)
+log.hear("Requested DISARM", 1.0)
+log.tick(12.0)
+log.on_vehicle("FBWA", True, 23.0)
+log.on_vehicle("FBWA", False, 30.0)
+note("a DISARM that was lost: that it disarms after landing was not this",
+     last(log)[:2] == ("DISARM", WARN), last(log))
+log = fresh(armed=False)
+log.hear("Requested ARM", 1.0)
+log.tick(12.0)
+log.on_vehicle("FBWA", True, 14.0)
+note("(armed a moment later is)", last(log)[1] == OK, last(log))
+
+log = fresh("RTL")
+log.hear("Requested mode change: LOITER", 1.0)
+log.hear("Requested mode change: RTL", 1.6)
+log.on_vehicle("RTL", True, 1.8)
+note("corrected within a second: that heartbeat may be of before",
+     last(log)[:2] == ("Mode RTL", WAIT), last(log))
+log.on_vehicle("LOITER", True, 2.8)
+log.on_vehicle("RTL", True, 3.8)
+note("the one after the mode in between is not",
+     last(log)[1:] == (OK, "Confirmed by the plane"), last(log))
+log = fresh("RTL")
+log.hear("Requested mode change: LOITER", 1.0)
+log.hear("Requested mode change: RTL", 1.6)
+for second in range(2, 7):
+    log.on_vehicle("RTL", True, float(second))
+note("nor is one of five seconds later", last(log)[1] == WAIT)
+log.on_vehicle("RTL", True, 7.0)
+note("(that is)", last(log)[1] == OK, last(log))
+log = fresh("FBWA")
+log.hear("Requested mode change: LOITER", 1.0)
+log.hear("Requested mode change: RTL", 1.6)
+log.on_vehicle("RTL", True, 1.9)
+note("a mode it was not in before is confirmed at once", last(log)[1] == OK,
+     last(log))
+log = fresh("FBWA")
+log.hear("Requested mode change: RTL", 1.0)
+log.hear("Requested mode change: LOITER", 1.5)
+log.hear("Requested mode change: RTL", 2.0)
+log.on_vehicle("RTL", True, 2.3)
+note("to and back: it may have done the first, not the third",
+     last(log)[1] == WAIT and log.orders[2].state == WARN,
+     [(o.title, o.said) for o in log.orders])
+
+TOOK = "ACK: MAV_CMD_DO_CHANGE_SPEED -> MAV_RESULT_ACCEPTED"
+log = fresh()
+log.hear("Requested speed change: 15.0 m/s", 1.0)
+log.hear("Requested speed change: 15.0 m/s", 1.4)
+log.hear("Requested speed change: 18.0 m/s", 1.8)
+log.hear(TOOK, 2.0)
+log.hear(TOOK, 2.2)
+note("the same speed twice, then another: the first two answers are theirs",
+     last(log)[:2] == ("Speed 18.0 m/s", WAIT), last(log))
+log.hear(TOOK, 2.6)
+note("the third is its own", last(log)[1] == OK, last(log))
+log = fresh()
+log.hear("Requested speed change: 15.0 m/s", 1.0)
+log.hear("Requested speed change: 15.0 m/s", 1.4)
+log.hear(TOOK, 1.6)
+note("one answer is enough for the two", last(log)[1] == OK, last(log))
+log.hear("Requested speed change: 18.0 m/s", 2.0)
+log.hear(TOOK, 2.1)
+note("but the other one is still on its way", last(log)[1] == WAIT)
+log.hear(TOOK, 2.6)
+note("(and then its own comes)", last(log)[1] == OK, last(log))
+log = fresh()
+log.hear("Requested speed change: 15.0 m/s", 1.0)
+log.hear("Requested speed change: 15.0 m/s", 1.4)
+log.hear(TOOK, 1.6)
+log.hear(TOOK, 1.9)
+log.hear("Requested speed change: 18.0 m/s", 2.4)
+log.hear(TOOK, 2.7)
+note("both answered before: the next answer is its own", last(log)[1] == OK,
+     last(log))
+log = fresh()
+log.hear("Requested speed change: 15.0 m/s", 1.0)
+log.hear("Requested speed change: 15.0 m/s", 1.4)
+log.hear(TOOK, 1.6)
+log.hear("Requested speed change: 18.0 m/s", 12.0)
+log.hear(TOOK, 12.4)
+note("so also ten seconds later: the lost one does not come any more",
+     last(log)[1] == OK, last(log))
+for after in (2.8, 4.0, 8.0):
+    log = fresh()
+    log.hear("Requested speed change: 15.0 m/s", 1.0)
+    log.hear("Requested speed change: 15.0 m/s", 4.0)
+    log.hear(TOOK, 4.4)
+    log.hear("Requested speed change: 18.0 m/s", 4.0 + after)
+    log.hear(TOOK, 4.4 + after)
+    note("pressed again as the first press was lost, and another speed %.1f s "
+         "after that: its answer is its own" % after, last(log)[1:]
+         == (OK, "Confirmed by the plane"), last(log))
+log = fresh(armed=False)
+for at in (1.0, 3.0, 4.5):
+    log.hear("Requested ARM", at)
+    if at > 1.0:
+        log.hear("ACK: MAV_CMD_COMPONENT_ARM_DISARM -> MAV_RESULT_FAILED",
+                 at + 0.4)
+note("ARM lost, refused, and refused again: that is said", last(log)
+     == ("ARM", BAD, "Refused by the plane"), last(log))
+log = fresh()
+log.hear("Requested speed change: 15.0 m/s", 1.0)
+log.hear("Requested speed change: 15.0 m/s", 1.4)
+log.hear(TOOK, 5.0)
+log.hear("Requested speed change: 18.0 m/s", 5.1)
+log.hear(TOOK, 5.4)
+note("a slow radio, four seconds there and back: the second answer is still "
+     "of the speed before", last(log)[1] == WAIT, last(log))
+log.hear(TOOK, 9.1)
+note("(and its own four seconds later)", last(log)[1] == OK, last(log))
+log = fresh()
+for at, speed in ((1.0, 15), (1.4, 15), (1.9, 18)):
+    log.hear("Requested speed change: %d.0 m/s" % speed, at)
+log.hear(TOOK, 5.0)
+log.hear(TOOK, 5.4)
+note("so also where nothing was answered before", last(log)[1] == WAIT,
+     last(log))
+
+log = fresh("FBWA")
+log.hear("Requested mode change: GUIDED", 1.0)
+log.hear("Sent fly-to: 40.660000, 30.105000 @ 100 m (relative)", 1.8)
+log.on_vehicle("GUIDED", True, 2.4)
+note("GUIDED by its button just before a fly-to proves the button",
+     (log.orders[0].state, log.orders[1].state) == (WAIT, OK),
+     [(o.title, o.said) for o in log.orders])
+log.hear("ACK: MAV_CMD_DO_REPOSITION -> MAV_RESULT_ACCEPTED", 2.6)
+note("and its own answer the fly-to", last(log)[1] == OK, last(log))
+log = fresh("FBWA")
+log.hear("Requested mode change: GUIDED", 1.0)
+log.hear("The aircraft refused GUIDED (MAV_RESULT_FAILED).", 1.5)
+log.hear("Sent fly-to: 40.660000, 30.105000 @ 100 m (relative)", 3.0)
+log.on_vehicle("GUIDED", True, 3.6)
+note("a GUIDED that was refused is no hindrance", last(log)[1] == OK,
+     last(log))
 
 log = fresh("FBWA")
 log.hear("Sent fly-to: 40.660000, 30.105000 @ 100 m (relative)", 1.0)
@@ -354,6 +579,57 @@ for i in range(2):
     heads_for(log, A, 101.0 + i)
 note("a place it was at long before is no hindrance",
      last(log)[1:] == (OK, "Confirmed by the plane"), last(log))
+
+log = fresh("LOITER")
+heads_for(log, C, 0.5)
+fly_to(log, A, 1.0)
+log.hear("ACK: MAV_CMD_DO_REPOSITION -> MAV_RESULT_ACCEPTED", 1.3)
+fly_to(log, B, 3.0)
+log.on_vehicle("GUIDED", True, 5.0)
+note("GUIDED may be of the fly-to before: the corrected one is not confirmed",
+     [o.state for o in log.orders] == [WAIT, OK],
+     [(o.title, o.said) for o in log.orders])
+for i in range(3):
+    heads_for(log, A, 6.0 + i)
+log.hear(GONE, 9.0)
+note("it flies to the first: no answer heard, as it is",
+     last(log)[1:] == (WARN, ai_helper.NOT_HEARD), last(log))
+log = fresh("LOITER")
+heads_for(log, C, 0.5)
+fly_to(log, A, 1.0)
+fly_to(log, B, 3.0)
+log.on_vehicle("GUIDED", True, 5.0)
+for i in range(2):
+    heads_for(log, B, 6.0 + i)
+note("it flies to the second: that is the proof", last(log)[1] == OK,
+     last(log))
+log = fresh("LOITER")
+fly_to(log, A, 1.0)
+fly_to(log, B, 40.0)
+log.on_vehicle("GUIDED", True, 42.0)
+note("one of long before does not count", last(log)[1] == OK, last(log))
+for alt, near_by, what in ((750, 0.0007, "78 m beside it"),
+                           (900, 0.0, "at another height")):
+    log = fresh("LOITER")
+    heads_for(log, C, 0.5)
+    fly_to(log, A, 1.0)
+    log.hear("ACK: MAV_CMD_DO_REPOSITION -> MAV_RESULT_ACCEPTED", 1.2)
+    log.on_vehicle("GUIDED", True, 1.3)
+    heads_for(log, A, 2.0)
+    log.hear("Requested mode change: LOITER", 6.0)
+    log.on_vehicle("LOITER", True, 6.3)
+    fly_to(log, (A[0] + near_by, A[1]), 10.0, alt)
+    log.on_vehicle("GUIDED", True, 11.0)
+    note("one that was obeyed, and left again, is over: the next %s is "
+         "confirmed by GUIDED" % what, last(log)[1:]
+         == (OK, "Confirmed by the plane"), last(log))
+log = fresh("LOITER")
+fly_to(log, A, 1.0)
+log.on_vehicle("LOITER", True, 2.0)
+fly_to(log, B, 5.0)
+log.on_vehicle("GUIDED", True, 6.0)
+note("one that never was may be what it obeys now", last(log)[1] == WAIT,
+     last(log))
 
 log = fresh("GUIDED")
 heads_for(log, A, 1.0)
@@ -475,6 +751,52 @@ note("Clear ends an upload that was going on",
      == [("Clear mission", OK), ("Update mission (5 waypoints)", WARN)],
      [(o.title, o.said) for o in list(log.orders)[:2]])
 
+for by, title in (("Clearing mission...", "Clear mission"),
+                  ("Fence OFF requested", "Geofence OFF")):
+    log = fresh()
+    log.hear("Uploading 40-corner fence...", 1.0)
+    log.hear(by, 2.5)
+    note("a fence on its way, and %s: it is stopped" % title, [
+        (o.title, o.state, o.said) for o in log.orders][1]
+        == ("Geofence (40 corners)", WARN, "Stopped by Clear")
+        and last(log)[:2] == (title, WAIT),
+        [(o.title, o.said) for o in log.orders])
+log = fresh()
+log.hear("Fence OFF requested", 1.0)
+log.hear("Uploading 4-corner fence...", 2.0)
+log.hear("Fence OFF requested", 3.0)
+note("also when the OFF before is waited for still",
+     last(log) == ("Geofence (4 corners)", WARN, "Stopped by Clear"),
+     last(log))
+READ = "Reading the mission and the geofence from the aircraft..."
+for by in ("Clearing mission...", "Fence OFF requested",
+           "Uploading 4-corner fence...", "Uploading 3-waypoint mission...",
+           "Updating 3-waypoint mission..."):
+    log = fresh()
+    log.hear(READ, 1.0)
+    log.hear(by, 2.0)
+    note("a read ends with: %s" % by, log.orders[1].said
+         == "Stopped by another command. Press Read again.",
+         log.orders[1].said)
+log = fresh()
+log.hear("Uploading 4-corner fence...", 1.0)
+log.hear(READ, 2.0)
+log.hear("No reply to the fence upload - trying again", 6.0)
+log.hear("Uploading 4-corner fence...", 6.1)
+note("tried again, the upload stops no read pressed since: that one waits",
+     last(log)[1] == WAIT, last(log))
+log = fresh()
+log.hear("Fence ON requested - breach action RTL", 1.0)
+log.hear("The aircraft did not confirm the fence setting - do not rely on it.",
+         9.0)
+note("the fence not confirmed", last(log)[1:]
+     == (WARN, "Not confirmed. Do not rely on the fence."), last(log))
+log.hear("Aircraft confirms geofence OFF", 19.0)
+note("OFF is no proof of it", last(log)[1] == WARN)
+log.hear("Aircraft confirms geofence ON", 20.0)
+note("confirmed after all", last(log)[1:]
+     == (OK, "Confirmed by the plane"), last(log))
+
 log = fresh()
 log.hear("Reading the aircraft's fence settings first...", 1.0)
 log.hear("Fence ON requested - breach action RTL", 2.0)
@@ -488,6 +810,9 @@ log.hear("The aircraft did not confirm the polygon fence - do not rely on "
          "it.", 12.0)
 note("a fence that is not enforced after all is told",
      last(log)[:2] == ("Geofence ON", WARN), last(log))
+log.hear("Aircraft confirms geofence ON", 14.0)
+note("and its setting said once more does not take that back",
+     last(log)[1] == WARN, last(log))
 log.hear("Fence OFF requested", 20.0)
 log.hear("FENCE_ENABLE is 0, but the aircraft says a fence is still ON - hold "
          "Clear to delete the fence points", 21.0)
@@ -549,6 +874,123 @@ quality.add({"rx_mps": 0.0, "loss_pct": 100.0}, 43.0)
 note("nor does a second without a message break it", True)
 
 
+# ---- the review of 2026-12-30
+def second_by_second(*told, start=0):
+    """A LinkQuality that was told these: (messages a second, % lost)."""
+    q = Q()
+    for i, (came, lost) in enumerate(told):
+        q.add({"rx_mps": float(came), "loss_pct": float(lost)},
+              float(start + i))
+    return q, float(start + len(told) - 1)
+
+
+q, now = second_by_second(*([(51, 0)] * 7 + [(0, 0)] * 3) * 3)
+note("dead for 3 of every 10 s, and the meter counts none of it: not Good",
+     25 < q.lost(now) < 40 and q.word(True, 1.0, now) == ("Weak", WARN),
+     (q.lost(now), q.word(True, 1.0, now)))
+q, now = second_by_second(*[(24, 0)] * 8, (0, 0), (0, 0), (24, 66.7),
+                          *[(24, 0)] * 2)
+note("where the meter counts them itself, they are not counted twice",
+     13 < q.lost(now) < 22, q.lost(now))
+q, now = second_by_second(*[(24, 0)] * 8, (0, 0), (48, 0), (24, 0))
+note("late, and then all at once: nothing was lost", q.lost(now) == 0.0,
+     q.lost(now))
+q, now = second_by_second(*[(6, 0), (6, 0), (0, 0)] * 5)
+note("six messages a second, and one second without: that is no loss",
+     q.lost(now) == 0.0, q.lost(now))
+q, now = second_by_second(*[(6, 0)] * 6, *[(0, 0)] * 4)
+note("four are", 35 < q.lost(now) < 45, q.lost(now))
+q, now = second_by_second(*[(0, 0)] * 9)
+note("nothing ever heard: no figure", q.lost(now) is None)
+q, now = second_by_second(*[(24, 0)] * 8, *[(0, 0)] * 45, (24, 0))
+note("back after three quarters of a minute: most was lost",
+     q.lost(now) > 80, q.lost(now))
+q = Q()
+for i in range(20):
+    q.add({"rx_mps": 24.0 if i < 12 else 1.0, "loss_pct": 0.0,
+           "heard_ago": max(0.1, i - 11.0)}, float(i))
+note("a radio on the ground that goes on talking is not the plane",
+     q.lost(19.0) > 60, q.lost(19.0))
+
+
+def metered(rate, seconds, lost=lambda t: False, arrives=lambda t: t,
+            several=False):
+    """{second: (percent, word)}, out of the figures of the real meters: of
+    the one link, or of one of several. `rate` gives how many messages a
+    second are sent, `lost` which never arrive and `arrives` when."""
+    q, seq, health = Q(), multilink.SequenceCounter(), multilink.LinkHealth()
+    sent, t, n = [], 0.0, 0
+    while t < seconds:
+        if not rate(t):
+            t += 0.01
+            continue
+        if not lost(t):
+            sent.append((arrives(t), n % 256))
+        n, t = n + 1, t + 1.0 / rate(t)
+    found, heard, was = {}, None, 0
+    for second in range(1, seconds + 1):
+        now, came = float(second), 0
+        while sent and sent[0][0] <= now:
+            at, number = sent.pop(0)
+            came, heard = came + 1, at
+            seq.count((1, 1), number, at)
+            health.on_frame(at, (1, 1), number, True)
+        gone, was = seq.lost - was, seq.lost
+        health.tick(now)
+        told = {"rx_mps": float(came), "heard_ago": heard and now - heard,
+                "loss_pct": 100.0 * gone / max(1, came + gone)}
+        if several:
+            told.update(rx_mps=health.rx_mps, loss_pct=health.loss_pct)
+        q.add(told, now)
+        found[second] = (q.lost(now), q.word(True, told["heard_ago"], now)[0])
+    return found
+
+
+def held(begin, seconds, faster):
+    """Arrives late: the link stands still, and then brings all of it."""
+    return lambda t: t if t < begin else max(
+        t, begin + seconds + (t - begin) / faster)
+
+
+for several in (False, True):
+    for hz, seconds, faster in ((24, 3.0, 3.0), (24, 4.0, 2.0),
+                                (24, 2.9, 10.0), (22, 3.4, 5.0),
+                                (51, 4.0, 3.0)):
+        begin = 20.3
+        full = begin + seconds + seconds / (faster - 1.0)
+        told = metered(lambda t: hz, 45, arrives=held(begin, seconds, faster),
+                       several=several)
+        # In the first second it is back, that may be not to be seen yet.
+        after = {s: v for s, v in told.items() if s >= math.ceil(full) + (
+            6 if several else 1)}
+        note("still for %.1f s, and then all of it comes (%d a second%s): "
+             "nothing is lost, and it is Good" % (
+                 seconds, hz, ", several links" if several else ""),
+             {w for _, w in after.values()} == {"Good"},
+             {s: v for s, v in after.items() if v[1] != "Good"})
+    for pause in (3.0, 4.0):
+        told = metered(lambda t: 0 if 20.3 < t < 20.3 + pause else 23, 40,
+                       several=several)
+        note("the plane itself says nothing for %.0f s: that is no loss (%s)"
+             % (pause, several), {told[s][1] for s in range(26, 41)}
+             == {"Good"}, [told[s] for s in range(24, 36)])
+    told = metered(lambda t: 24, 45, lost=lambda t: 20.3 < t < 23.3,
+                   several=several)
+    note("three seconds of it lost: about 30 %% of ten (%s)" % several,
+         24 < told[28][0] < 36 and told[28][1] == "Weak",
+         [told[s] for s in range(22, 36)])
+    for busy in (100, 40):
+        told = metered(lambda t: busy if t < 27 else 22, 50,
+                       lost=lambda t: 36.0 < t < 39.0, several=several)
+        note("so also where %d a second came until ten seconds before (%s)"
+             % (busy, several), 24 < told[45][0] < 36,
+             [told[s] for s in range(38, 48)])
+told = metered(lambda t: 51, 60, lost=lambda t: t > 10 and t % 10 < 3.0)
+note("dead for 3 of every 10 s, by the real meter: not Good",
+     all(told[s][1] == "Weak" and 20 < told[s][0] < 42
+         for s in range(35, 61)), [told[s] for s in range(35, 61)])
+
+
 def fly(screen, seconds, hz, now, loss=0.0, every=None):
     """Attitude and position coming at these rates, thinned out by loss.
     How often the aircraft was asked again meanwhile."""
@@ -564,7 +1006,7 @@ def fly(screen, seconds, hz, now, loss=0.0, every=None):
                 n += 1
                 if n * 37 % 100 >= loss:        # spread out evenly
                     screen.heard(what, now)
-        if i % 20 == 19 and screen.tick(now, loss):
+        if i % 20 == 19 and screen.tick(now, lambda _span: loss):
             asked += 1
             if every:
                 hz = every(asked) or hz
@@ -577,28 +1019,222 @@ note("4 and 2 Hz can be less", S.can_reduce((4.0, 2.0, False)))
 note("1 and 1 cannot", not S.can_reduce((1.0, 1.0, False)))
 note("nothing is asked for by itself, whatever the link is like",
      fly(screen, 30, (4, 2), 0.0, 40)[0] == 0 and not screen.reduced)
-screen.ask(True, (4.0, 2.0, False), 100.0, 12.0)
+screen.ask(True, (4.0, 2.0, False), 100.0, lambda _span: 12.0)
 note("once is enough if it arrives", fly(screen, 30, (1, 1), 100.0)[0] == 0
      and screen.taken is True, screen.taken)
-screen.ask(False, (4.0, 2.0, False), 200.0, 1.0)
+screen.ask(False, (4.0, 2.0, False), 200.0, lambda _span: 1.0)
 note("and back the same", fly(screen, 30, (4, 2), 200.0)[0] == 0
      and screen.taken is True and not screen.reduced)
 screen = S()
-screen.ask(True, (4.0, 2.0, False), 100.0, 30.0)
+screen.ask(True, (4.0, 2.0, False), 100.0, lambda _span: 30.0)
 asked, now = fly(screen, 60, (4, 2), 100.0, 30.0,
                  lambda n: (1, 1) if n == 2 else None)
 note("lost twice, it is asked for twice more, and then no more",
      asked == 2 and screen.taken is True, asked)
 screen = S()
-screen.ask(True, (4.0, 2.0, False), 100.0, 30.0)
+screen.ask(True, (4.0, 2.0, False), 100.0, lambda _span: 0.0)
 asked, now = fly(screen, 90, (1, 2), 100.0)
 note("half of it is not it, and it is not asked for for ever",
      asked == S.TRIES - 1 and screen.taken is False, asked)
 screen = S()
-screen.ask(True, (4.0, 2.0, False), 100.0, None)
+screen.ask(True, (4.0, 2.0, False), 100.0, lambda _span: None)
 asked, now = fly(screen, 40, (0, 0), 100.0)
 note("with nothing heard at all nothing is said of it",
      asked == 0 and screen.taken is None)
+
+
+
+class Air:
+    """A plane that sends both at these rates, and 14 other messages a
+    second, over a radio with breaks; the meter as it is, which counts no
+    break of a hundred messages or more; and the pilot's button."""
+
+    def __init__(self, hz=(4.0, 2.0), full=False):
+        self.screen, self.hz, self.full = S(), hz, full
+        self.quality, self.gap, self.told = Q(), 0.0, [0.0, 0.0]
+        self.heard = 0.0
+        self.now, self.kept = 0.0, [0.0, 0.0]
+        self.asked = []                 # when, by itself
+        self.said = []                  # (when, taken) as it changes
+        self.arrives = lambda t: True
+        self.still = lambda t: False    # nothing is lost, it comes later
+        self.rates = (4.0, 2.0)         # those in Settings
+        self.held = []
+
+    def lost(self, span):
+        return self.quality.lost(self.now, span, late=True)
+
+    def run(self, seconds, on_ask=None):
+        for i in range(int(seconds * 20)):
+            self.now = round(self.now + 0.05, 2)
+            some, these = (sum(self.hz) + 14.0) * 0.05, []
+            for k, what in enumerate(("attitude", "position")):
+                self.kept[k] += self.hz[k] * 0.05
+                if self.kept[k] >= 1.0 - 1e-9:
+                    self.kept[k] -= 1.0
+                    these.append(what)
+            if self.arrives(self.now):
+                self.held.append((some, these))
+            else:
+                self.gap += some
+            # Held back, it comes three times as fast as usual.
+            for _ in range(0 if self.still(self.now) else 3):
+                if self.held:
+                    some, these = self.held.pop(0)
+                    self.told[0] += some
+                    self.told[1] += self.gap if self.gap < 100.0 else 0.0
+                    self.gap, self.heard = 0.0, self.now
+                    for what in these:
+                        self.screen.heard(what, self.now)
+            if i % 20 == 19:
+                came, lost = self.told
+                self.told = [0.0, 0.0]
+                self.quality.add({
+                    "rx_mps": came, "heard_ago": self.now - self.heard,
+                    "loss_pct": 100.0 * lost / (came + lost) if came else 0.0
+                    }, self.now)
+                if self.screen.tick(self.now, self.lost):
+                    self.asked.append(self.now)
+                    if on_ask and self.arrives(self.now):
+                        on_ask()
+                if not self.said or self.said[-1][1] != self.screen.taken:
+                    self.said.append((self.now, self.screen.taken))
+        return self
+
+    def press(self, reduced, arrives=False, hz=(1.0, 1.0)):
+        self.screen.ask(reduced, self.rates + (self.full,), self.now,
+                        self.lost)
+        self.said = []
+        if arrives:
+            self.hz = hz
+        return self
+
+
+for before, silent in ((1.0, 8.0), (4.0, 8.0), (0.5, 20.0), (5.5, 5.0)):
+    air = Air().run(20)
+    air.press(True)                     # lost on the way
+    begins = air.now + before
+    air.arrives = lambda t: not begins < t < begins + silent
+
+    def obeys():
+        air.hz = (1.0, 1.0)
+    air.run(60, obeys)
+    note("lost, and %.0f s of silence after %.1f s: asked again, and called "
+         "done only then" % (silent, before), air.asked
+         and air.screen.taken is True
+         and not any(t is True and when < air.asked[-1]
+                     for when, t in air.said), (air.asked, air.said))
+air = Air().run(20)
+for reduced, hz in ((True, (1.0, 1.0)), (False, (4.0, 2.0))):
+    air.arrives = lambda t: True
+    air.press(reduced, True, hz).run(20)
+    start = air.now
+    air.said = []
+    air.arrives = lambda t: (t - start) % 40.0 > 12.0
+    air.run(160)
+    note("the plane does as asked, and four breaks of 12 s: it stays so (%s)"
+         % reduced, [t for _, t in air.said] == [True], air.said)
+for seconds, apart, normal in ((9.0, 15.0, (4.0, 2.0)),
+                               (11.0, 17.0, (4.0, 2.0)),
+                               (6.0, 9.0, (2.0, 2.0))):
+    for reduced, hz in ((True, (1.0, 1.0)), (False, normal)):
+        air = Air(normal).run(20)
+        air.rates = normal
+        air.press(True, True).run(30)
+        if not reduced:
+            air.press(False, True, hz).run(30)
+        start = air.now
+        air.said = []
+        air.still = lambda t: 5.0 < t - start and (
+            (t - start - 5.0) % apart < seconds and t - start < 5 + 4 * apart)
+        air.run(120)
+        note("a link that stands still for %.0f s again and again, and loses "
+             "nothing: no word of it (%s)" % (seconds, reduced),
+             [t for _, t in air.said] == [True], air.said)
+import random
+for seed in range(4):
+    dice, air = random.Random(seed), Air().run(20)
+    lost_until = [0.0]
+
+    def bursts(t):
+        if t > lost_until[0] + 0.4 and dice.random() < 0.05:
+            lost_until[0] = t + dice.uniform(0.3, 2.0)
+        return t > lost_until[0]
+    for reduced, hz in ((True, (1.0, 1.0)), (False, (4.0, 2.0))):
+        air.arrives = lambda t: True
+        air.press(reduced, True, hz).run(15)
+        air.said, air.arrives = [], bursts
+        air.run(150)
+        note("a radio that loses in bursts, %d %s: no word of it" % (
+            seed, reduced), [t for _, t in air.said] == [True], air.said)
+    for part in (0.3, 0.6):
+        for obeyed_after in (1, 3):
+            air = Air().run(20)
+            air.arrives = lambda t: dice.random() >= part
+            air.press(True)
+
+            def when():
+                if len(air.asked) >= obeyed_after - 1:
+                    air.hz = (1.0, 1.0)
+            when()
+            air.run(150, when)
+            does = air.hz == (1.0, 1.0)     # or every request was lost
+            note("%.0f %% lost, the plane does it at time %d (%d): asked so "
+                 "often, and said as it is" % (100 * part, obeyed_after,
+                                               seed),
+                 obeyed_after - 1 <= len(air.asked) < S.TRIES
+                 and [t for _, t in air.said] == [None, does],
+                 (air.asked, air.said))
+air = Air().run(20)
+air.press(True, True).run(20)
+air.hz = (4.0, 2.0)
+air.run(15)
+note("the plane sends all of it again: that is seen still",
+     air.screen.taken is False, air.said)
+air = Air((16.0, 10.0), full=True).run(30).press(True)
+rate = air.screen._normal
+note("with full telemetry the rates are those that come",
+     abs(rate["attitude"] - 16) < 1 and abs(rate["position"] - 10) < 1, rate)
+for wait in (3, 4, 5, 7):
+    air = Air((4.0, 4.0), full=True).run(wait)
+    rate = air.press(True, True).screen._normal
+    air.run(40)
+    note("pressed %d s after connecting: the rates are right, and it is seen "
+         "that it is done" % wait, rate and all(
+             3.0 < r < 5.5 for r in rate.values()) and air.asked == []
+         and [t for _, t in air.said] == [None, True],
+         (rate, air.asked, air.said))
+air.screen.reset()
+air.screen.heard("attitude", 1000.0)
+note("a link closed: what came over it does not count for the next",
+     len(air.screen._at["attitude"]) == 1)
+for reduced in (True, False):
+    air = Air((1.0, 1.0), full=True).run(20)
+    if not reduced:
+        air.press(True).run(30)
+        air.asked = []
+    air.press(reduced).run(60)
+    note("once a second as it is: asked for three times in all, and then it "
+         "is said that it cannot be seen", len(air.asked) == 2
+         and air.screen.unseen and air.screen.taken is None,
+         (air.asked, air.screen.unseen))
+air.press(True)
+note("and pressed again it begins again", not air.screen.unseen)
+air = Air().run(20).press(True, True).run(20)
+air.asked, air.hz = [], (4.0, 0.0)
+air.press(False).run(200)
+note("one of the two never comes: it is not waited for without end",
+     air.screen.unseen and len(air.asked) == S.TRIES - 1,
+     (air.asked, air.screen.taken))
+air.hz = (4.0, 2.0)
+air.run(40)
+note("and once it does come, it is seen", air.screen.taken is True
+     and not air.screen.unseen, air.said)
+air = Air((1.0, 1.0), full=True).run(20)
+air.arrives = lambda t: False
+air.press(True).run(60)
+note("but not while nothing is heard", air.asked == []
+     and not air.screen.unseen, air.asked)
 
 contacts = [{"lat": 40.7, "lon": 30.1, "alt_baro": 10000, "flight": "ONE"},
             {"lat": 40.66, "lon": 30.2, "alt_baro": "ground", "flight": "",
@@ -609,6 +1245,18 @@ note("the nearest comes first, one too far away not at all",
      [n[2] for n in near] == ["ONE", "4b1234"], near)
 note("4.5 km north, 1850 m higher", abs(near[0][0] - 4.47) < 0.1
      and near[0][1] == "N" and abs(near[0][3] - 1848) < 1, near[0])
+for qnh, amsl in ((995.0, 1250.0), (1013.25, 1250.0), (1030.0, 1250.0),
+                  (1030.0, 30.0)):
+    # What the transponder of an aircraft right beside the plane sends.
+    press = qnh * (1 - 0.0065 * amsl / 288.15) ** 5.255
+    feet = 145366.45 * (1 - (press / 1013.25) ** 0.190284)
+    height = ai_helper.pressure_height(amsl, qnh)
+    note("QNH %.0f, %.0f m: one beside the plane is at its height"
+         % (qnh, amsl), abs(feet * 0.3048 - height) < 8.0,
+         (feet * 0.3048, height))
+note("no pressure known: the height is not either",
+     ai_helper.pressure_height(1250.0, None) is None
+     and ai_helper.nearby(contacts, 40.66, 30.105, None)[0][3] is None)
 note("8 km east, its height not known", abs(near[1][0] - 8.0) < 0.1
      and near[1][1] == "E" and near[1][3] is None, near[1])
 
@@ -638,7 +1286,8 @@ app_main.MainWindow._report_graphics_adapter = lambda _s: None
 map_view.MapView.setHtml = fpv_view.FpvView.setHtml = lambda *_a: None
 map_view.MapView._run_js = lambda _s, script: None
 app = QApplication.instance() or QApplication(sys.argv)
-claude_online._windows_read = lambda _name: ""      # not the pilot's own key
+# Not the pilot's own key.
+claude_online._windows_read = claude_online._mac_read = lambda _name: ""
 w = app_main.MainWindow("udp:127.0.0.1:14999")
 
 
@@ -676,6 +1325,9 @@ window = w._helper_window
 note("the button opens the window",
      window is not None and window.isVisible())
 note("beside the others, not in their way", not window.isModal())
+bar = window.findChild(QScrollArea).verticalScrollBar()
+note("a long list of commands has the scroll bar of the other windows",
+     bar.sizeHint().width() == 9, bar.sizeHint())
 for i in range(12):                     # a poor link, for twelve seconds
     w.on_link_stats({"rx_bps": 900.0, "tx_bps": 50.0, "rx_mps": 30.0,
                      "loss_pct": 20.0, "silent_s": 0.0})
@@ -818,7 +1470,8 @@ note("and is not hidden", "had a fault" in window.advice.text(),
      window.advice.text())
 w._helper.log.hear, w._helper.fault = broken, ""
 
-w._helper.screen.ask(True, (4.0, 2.0, False), time.monotonic(), 10.0)
+w._helper.screen.ask(True, (4.0, 2.0, False), time.monotonic(),
+                     lambda _span: 10.0)
 w.on_disconnect_requested()
 window.refresh()
 note("Disconnect: nothing of the old link is left standing",
@@ -843,9 +1496,10 @@ imported = {a.name.split(".")[0] for n in ast.walk(tree)
 imported |= {n.module.split(".")[0] for n in ast.walk(tree)
              if isinstance(n, ast.ImportFrom)}
 note("the helper's file has no way to the aircraft, nor to the internet but "
-     "by Claude's",
+     "by Claude's and the weather's",
      imported == {"html", "math", "re", "time", "traceback", "collections",
-                  "PySide6", "claude_online", "claude_windows"},
+                  "PySide6", "claude_online", "claude_windows", "conditions",
+                  "conditions_windows"},
      sorted(imported))
 hooks = [n for c in ast.walk(ast.parse(main_source))
          if isinstance(c, ast.ClassDef) and c.name == "MainWindow"
@@ -854,9 +1508,116 @@ hooks = [n for c in ast.walk(ast.parse(main_source))
 reached = {n.func.attr for h in hooks for n in ast.walk(h)
            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
            and ast.unparse(n.func.value) in ("self.link", "link")}
-note("and for it the main window asks the link two things only",
-     len(hooks) >= 8 and reached == {"heard_ago", "ask_screen_data"},
+note("and for it the main window asks the link three things only: none of them "
+     "changes anything but how often it is told",
+     len(hooks) >= 8 and reached == {"heard_ago", "ask_screen_data",
+                                     "ask_settings"},
      sorted(reached))
+
+
+# ---- a low screen: 1080 lines at 175 % leave 539
+import claude_windows
+
+real = claude_windows.free_height
+for module in (ai_helper, claude_windows):
+    module.free_height = lambda _window: 539
+import claude_online
+
+
+class Nothing:
+    lasting, locked = True, False
+
+    def read(self):
+        return ""
+
+    def where(self):
+        return "Nowhere."
+
+
+class Mute:
+    problem = ""
+
+    def say(self, _text):
+        pass
+
+    def shut(self):
+        pass
+
+
+def ends(window, text):
+    """Whether a button can be seen: at once, and once it is scrolled to."""
+    made = next(b for b in window.findChildren(QPushButton)
+                if b.text() == text)
+    page = window.findChild(claude_windows.Page)
+
+    def seen():
+        at = made.mapTo(page.viewport(), made.rect().bottomRight())
+        return page.viewport().rect().contains(at)
+    first = seen()
+    page.ensureWidgetVisible(made)
+    spin(0.05)
+    return first, seen()
+
+
+def opened():
+    kept = {}
+    made = ai_helper.HelperWindow(
+        ai_helper.Helper(), lambda: {
+            "connected": False, "heard_ago": None, "rates": (4.0, 2.0, False),
+            "adsb": "off", "lat": None, "lon": None, "amsl": None,
+            "last": None}, None,
+        claude_online.Claude(lambda: kept, kept.__setitem__, Nothing()),
+        Mute(), app_main.NumberBox)
+    made.show()
+    spin(0.1)
+    return made
+
+
+low = opened()
+note("a low screen: the window is no higher than it", low.height() == 539
+     and low.minimumHeight() == 539, (low.height(), low.minimumHeight()))
+note("and Claude's buttons can be reached, by scrolling",
+     ends(low, "Flight report") == (False, True))
+low.claude.open_set_up()
+spin(0.1)
+def wheel(window, x, y, notches):
+    for _ in range(notches):
+        QTest.wheelEvent(window.windowHandle(), QPointF(x, y), QPoint(0, -120))
+        spin()
+
+
+setting, page = low.claude._set_up, low.claude._set_up.page
+box = setting.model
+index, page_top = box.currentIndex(), page.verticalScrollBar()
+page_top.setValue(0)
+spin()
+middle = box.mapTo(setting, box.rect().center())
+wheel(setting, middle.x(), middle.y(), 3)
+note("the wheel moves the page, not the box that slides under it",
+     box.currentIndex() == index and page_top.value() > 0,
+     (box.currentText(), page_top.value(), page_top.maximum()))
+note("Set up the same", low.claude._set_up.height() == 539
+     and ends(low.claude._set_up, "OK")[1], low.claude._set_up.height())
+low.claude._set_up.close()
+low.shut()
+for module in (ai_helper, claude_windows):
+    module.free_height = lambda _window: 1000
+low = opened()
+page = low.findChild(claude_windows.Page)
+note("on any other there is nothing to scroll, and it is as high as drawn",
+     (low.width(), low.height()) == (440, 690)
+     and page.verticalScrollBar().maximum() == 0
+     and not page.verticalScrollBar().isVisible()
+     and page.widget().size() == low.size()
+     and ends(low, "Flight report") == (True, True))
+low.resize(440, 100)
+spin(0.1)
+note("and is not made lower than what is in it",
+     low.height() == low.minimumHeight() > 600
+     and page.verticalScrollBar().maximum() == 0, low.height())
+low.shut()
+for module in (ai_helper, claude_windows):
+    module.free_height = real
 
 
 print("")

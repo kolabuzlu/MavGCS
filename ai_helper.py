@@ -29,7 +29,10 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QVBoxLayout)
 
 from claude_online import FlightLog
-from claude_windows import ClaudePanel, panel
+from claude_windows import (SCROLL, ClaudePanel, Page, free_height,
+                            panel)
+from conditions import Watch
+from conditions_windows import Conditions
 
 WAIT, OK, WARN, BAD = "wait", "ok", "warn", "bad"
 
@@ -278,6 +281,11 @@ class Order:
         self.state = WAIT
         self.said = "Waiting for the plane..."
         self.owed = 0           # answers still due to the presses before it
+        self.twice = 0          # the same pressed again: so many more due
+        self.pressed = now      # the last time
+        self.also = 0           # so many may still come of the order before,
+        self.also_of = 0.0      # which was pressed last at that time
+        self.ended = now
         self.answered = False
         self.mode = None        # what the aircraft was in when it was given
         self.armed = None
@@ -288,6 +296,8 @@ class Order:
         # No answer was heard. What the aircraft says of itself may still
         # show that it obeyed.
         self.unheard = False
+        self.open_until = 0.0   # the same, but only until then
+        self.after_upload = False   # AUTO, as Start Mission orders it
 
 
 class OrderLog:
@@ -300,8 +310,11 @@ class OrderLog:
         self.answer_s = None        # how long the last answer took
         self._mode = None
         self._armed = None
+        self._modes = {}            # mode: when it was last heard in it
+        self._due = self.DUE_S      # after a press an answer can still come
         self._fix = None            # (when, lat, lon) of the aircraft
         self._goal = None           # (lat, lon, metres it may be off, when)
+        self._left_at = 0.0         # GUIDED, for another mode
         self.changes = 0
 
     # ---- what is told from outside ----
@@ -317,7 +330,7 @@ class OrderLog:
             if found:
                 self._on_end(kind, state, said, title, found, now)
                 if text.endswith(" - starting AUTO"):
-                    self._give("mode", "Mode AUTO", 15, now)
+                    self._starting_auto(now)
                 return
         for pattern, kind, title, wait in ORDERS:
             found = pattern.match(text)
@@ -332,30 +345,72 @@ class OrderLog:
                     order.until = max(order.until, now + 25)
                 return
         if text == "Starting AUTO":
-            self._give("mode", "Mode AUTO", 15, now)
+            self._starting_auto(now)
             return
         self._on_echo(text, now)
 
+    def _starting_auto(self, now):
+        before = self.orders[0] if self.orders else None
+        self._give("mode", "Mode AUTO", 15, now)
+        self.orders[0].after_upload = self.orders[0] is not before
+
     def on_vehicle(self, mode, armed, now):
         """A heartbeat of the aircraft: the best proof there is."""
+        self._modes[mode] = now
+        self._lapse(now)
         order = self._open("mode")
-        if order is not None and order.title == "Mode %s" % mode:
+        if order is not None and order.title != "Mode %s" % mode:
+            self._not_done(order, now)
+        elif order is not None and not self._of_before(order, now):
             self._end(order, OK, CONFIRMED, now)
         order = self._waiting("goto")
         if (order is not None and mode == "GUIDED"
                 and order.mode not in (None, "GUIDED")
-                and self._last_of_two(order, "mode")):
+                and self._last_of_two(order, "mode")
+                and not self._others_before(order)):
             self._end(order, OK, CONFIRMED, now)
         order = self._open("goto")
         if (order is not None and self._mode == "GUIDED"
                 and mode != "GUIDED"):
             order.before = []           # it goes somewhere else since
+        if self._mode == "GUIDED" and mode != "GUIDED":
+            self._left_at = now
         order = self._open("arm")
-        if (order is not None and order.armed is not None
-                and order.armed != armed
-                and armed == (not order.title.startswith("DISARM"))):
+        if (order is not None
+                and armed != (not order.title.startswith("DISARM"))):
+            self._not_done(order, now)
+        elif (order is not None and order.armed is not None
+                and order.armed != armed):
             self._end(order, OK, CONFIRMED, now)
         self._mode, self._armed = mode, armed
+
+    def _not_done(self, order, now):
+        """Given up a while ago, and the plane is heard not to have done it.
+        If it does so one day, that was not for this."""
+        if order.state != WAIT and now - order.ended > self.HEARTBEATS_S:
+            order.unheard, order.open_until = False, 0.0
+
+    def _of_before(self, order, now):
+        """Whether a heartbeat in the mode that is asked for may be one from
+        before the press: another mode was asked for in between, the plane
+        was in this one until then, and it has not been heard in the other."""
+        if now - order.at >= self.OLD_BEAT_S:
+            return False
+        between = None
+        for o in self.orders:
+            if o.kind != "mode" or o.at > order.at or o is order or (
+                    o.state == BAD or order.at - o.at >= self.UNDER_WAY_S):
+                continue
+            if o.title == order.title:
+                if between is not None:
+                    break               # asked for before that one as well
+            elif between is None:
+                between = o
+                if "Mode %s" % o.mode == order.title:
+                    break
+        else:
+            return False
+        return self._modes.get(between.title[5:], -1e9) < between.at
 
     # The aircraft says which way its target is in whole degrees, and where
     # it is itself up to a second earlier. Measured on ArduPlane 4.7.3, 14
@@ -410,6 +465,7 @@ class OrderLog:
         for order in self.orders:
             order.unheard = False
         self.answer_s = self._mode = self._armed = None
+        self._modes, self._due = {}, self.DUE_S
         self._fix = self._goal = None
         self.changes += 1
 
@@ -417,6 +473,13 @@ class OrderLog:
         for order in self.orders:
             if order.state == WAIT and now >= order.until:
                 self._end(order, WARN, NOT_HEARD, now)
+        self._lapse(now)
+
+    def _lapse(self, now):
+        """What is heard from now on is no proof for these any more."""
+        for order in self.orders:
+            if order.open_until and now >= order.open_until:
+                order.open_until, order.unheard = 0.0, False
 
     # ---- inside ----
 
@@ -444,6 +507,18 @@ class OrderLog:
                 return False
         return False
 
+    def _others_before(self, order):
+        """Whether another place, or height, or GUIDED by its button, was
+        ordered so shortly before that the aircraft may be in GUIDED for
+        that one."""
+        return any((o.kind == "goto" and (o.what, o.title)
+                    != (order.what, order.title) or o.title == "Mode GUIDED")
+                   and o.state != BAD and o is not order
+                   and 0.0 <= order.at - o.at < self.UNDER_WAY_S
+                   # Obeyed, and gone from it to another mode: it is over.
+                   and not (o.state == OK and o.at < self._left_at < order.at)
+                   for o in self.orders)
+
     @staticmethod
     def _apart(one, two):
         """Metres between two places."""
@@ -451,20 +526,37 @@ class OrderLog:
         return 111320.0 * math.hypot(two[0] - one[0], east)
 
     def _give(self, kind, title, wait, now, what=()):
+        # What the link gives up for this one, without a line about it.
+        stopped = kind == "clear" or (kind, title) == ("switch",
+                                                       "Geofence OFF")
+        if kind == "clear":
+            self._stop("mission", "Stopped by Clear", now)
+        if stopped:
+            self._stop("fence", "Stopped by Clear", now)
         before = self._waiting(kind)
         if (before is not None and before.title == title
                 and before.what == what):
             # The same once more: an answer to either is an answer to both.
-            before.until = now + wait
+            before.until, before.pressed = now + wait, now
+            if kind in ANSWERS.values():
+                before.twice += 1
             return
-        if kind == "clear" and self._waiting("mission") is not None:
-            self._end(self._waiting("mission"), WARN, "Stopped by Clear", now)
+        if stopped or kind in ("mission", "fence"):
+            self._stop("plan", "Stopped by another command. Press Read "
+                       "again.", now)
         order = Order(kind, title, now, now + wait)
         if before is not None:
             # The answer to that one may still come, and must not be taken
             # for the answer to this one.
             order.owed = before.owed + (0 if before.answered else 1)
             self._end(before, WARN, REPLACED, now)
+        last = next((o for o in self.orders if o.kind == kind), None)
+        if last is not None and (last.title, last.what) != (title, what):
+            # Pressed twice, it has two answers - or one, where a press was
+            # lost. Then nothing more comes, and it is not waited for long.
+            order.also = last.twice + (
+                last.also if now < last.also_of + self._due else 0)
+            order.also_of = last.pressed
         order.mode, order.armed = self._mode, self._armed
         order.what = what
         if kind == "goto":
@@ -480,11 +572,20 @@ class OrderLog:
         self.orders.appendleft(order)
         self.changes += 1
 
+    def _stop(self, kind, said, now):
+        order = self._waiting(kind)
+        if order is not None:
+            self._end(order, WARN, said, now)
+
     def _end(self, order, state, said, now):
         order.state = state
         order.said = said
+        order.ended = now
         order.unheard = state == WARN and said.startswith(
             (UNCONFIRMED, NOT_HEARD, NOT_IN_AUTO))
+        # A mode it goes into by itself too, one day.
+        order.open_until = (now + self.LATE_S if order.unheard
+                            and order.kind in ("mode", "arm") else 0.0)
         self.changes += 1
 
     def _on_end(self, kind, state, said, title, found, now):
@@ -500,6 +601,18 @@ class OrderLog:
             order = Order(kind, title, now, now)
             self.orders.appendleft(order)
         self._end(order, state, said, now)
+        if found.re.pattern.startswith("The aircraft did not confirm the "
+                                       "fence setting"):
+            order.unheard = True        # it may say it yet
+        elif found.re.pattern.startswith("Mode changed to "):
+            # That may have been the heartbeat of the press before.
+            order.unheard = True
+            order.open_until = now + self.HEARTBEATS_S
+
+    HEARTBEATS_S = 10.0
+    LATE_S = 60.0           # later the plane has its own reasons
+    OLD_BEAT_S = 5.0        # so old a heartbeat can be as it is heard
+    DUE_S = 3.0             # and an answer to a press, on a quick radio
 
     def _on_ack(self, command, result, now):
         if result == "MAV_RESULT_IN_PROGRESS":
@@ -511,6 +624,14 @@ class OrderLog:
                 order.answered = True
                 self.answer_s = now - order.at
                 self.changes += 1
+                if order.after_upload and result != "MAV_RESULT_ACCEPTED":
+                    # Of a mode button's the link says so itself, and may
+                    # still be asking. This one it does not ask for again.
+                    self._end(order, BAD, REFUSED, now)
+                    # Or that was a late answer to the mode before. In AUTO
+                    # a moment later, the plane has taken this one.
+                    order.unheard = True
+                    order.open_until = now + self.HEARTBEATS_S
             return
         kind = ANSWERS.get(command)
         if kind is not None:
@@ -521,12 +642,20 @@ class OrderLog:
         if order is None:
             # Late, and nothing newer was asked meanwhile: still an answer.
             order = next((o for o in self.orders if o.kind == kind), None)
+            if order is not None and not order.unheard and order.twice:
+                order.twice -= 1        # the one to the second press of it
             if (order is None or not order.unheard
                     or now - order.at > 30):
                 return
+        # As long as this at the least takes an answer here.
+        due = min(10.0, max(self.DUE_S, 1.0 + 1.5 * (now - order.pressed)))
+        if order.also and now < order.also_of + max(due, self._due):
+            order.also -= 1
+            return
         if order.owed:
             order.owed -= 1
             return
+        self._due = due
         self.answer_s = now - order.at
         self._end(order, OK if accepted else BAD,
                   CONFIRMED if accepted else REFUSED, now)
@@ -542,7 +671,7 @@ class OrderLog:
                 (r"Terrain following is (\S+)$", "terrain",
                  "Terrain following {0}")):
             found = re.match(pattern, text)
-            order = self._waiting(kind) if found else None
+            order = self._open(kind) if found else None
             if order is not None and order.title == self._fill(title, found):
                 self._end(order, OK, CONFIRMED, now)
 
@@ -554,30 +683,88 @@ class LinkQuality:
     SILENT_S = 5.0          # as the main window's own line has it
     WEAK_PCT = 10.0
     GOOD_PCT = 5.0
+    BUSY, LEAST = 20.0, 5.0     # messages a second
+    LATELY = 5                  # seconds, for what usually comes
+    HALF_ROUND = 128            # message numbers: of more the meter is silent
 
     def __init__(self):
         self.clear()
 
     def clear(self):
-        self._seen = deque(maxlen=60)       # (when, arrived, lost) a second
+        # Of each second: [when, arrived, lost, lost by a guess, silent,
+        # arrived and lost without what came late]
+        self._seen = deque(maxlen=60)
+        self._usual = 0.0           # of the last of these
+        self._break = [], 0.0       # the last silent seconds, and their end
+        self._late = 0.0            # messages of theirs that may come yet
+        self._late_until = 0.0
         self.links = []
         self.weak = False
 
     def add(self, stats, now):
         arrived = max(0.0, float(stats.get("rx_mps", 0.0)))
         loss = min(99.9, max(0.0, float(stats.get("loss_pct", 0.0))))
-        self._seen.append((now, arrived, arrived * loss / (100.0 - loss)))
+        lost = arrived * loss / (100.0 - loss)
+        # By the plane: a radio on the ground goes on talking by itself.
+        ago = stats.get("heard_ago", 0.0)
+        silent = arrived <= 0 or ago is None or ago >= 1.0
+        self._seen.append([now, arrived, lost, 0.0, silent, arrived + lost])
+        self._over_silence(ago, arrived + lost, lost, now)
         self.links = list(stats.get("links") or [])
         lost = self.lost(now)
         if lost is not None:
             self.weak = lost >= (self.GOOD_PCT if self.weak
                                  else self.WEAK_PCT)
 
-    def lost(self, now, span=SPAN_S):
-        """Percent of the messages that did not arrive, or None."""
+    def _over_silence(self, ago, count, lost, now):
+        """The meter goes by the numbers of the messages, which begin again
+        after 255: of a break with more than half of that in it, it counts
+        none as lost. So the seconds in which nothing came count with what
+        usually comes, until the meter has a figure of its own for them."""
+        seen = list(self._seen)
+        if seen[-1][4]:
+            silent = []
+            for second in reversed(seen):
+                if not second[4]:
+                    break
+                silent.append(second)
+            heard = sorted([s[5] for s in seen if not s[4]][-self.LATELY:])
+            if len(heard) >= 3:
+                self._usual = heard[len(heard) // 2]
+            if self._usual >= (self.LEAST if len(silent) > 1 else self.BUSY):
+                # With few messages one such second is nothing.
+                for second in silent:
+                    second[3] = max(0.0, self._usual - second[1])
+            self._break, self._late = (silent, ago), 0.0
+            return
+        silent, ago = self._break
+        guessed = sum(s[3] for s in silent)
+        known = 0.0
+        if len(seen) > 1 and seen[-2][4] and guessed:
+            # Heard again. How many were sent meanwhile?
+            sent = self._usual * ((ago or 1e9) + 1.0 - min(
+                1.0, count / self._usual))
+            if lost >= sent / 2.0 or 1.1 * sent < self.HALF_ROUND:
+                known = guessed             # the meter has counted them
+            else:
+                known = lost
+            self._late = max(0.0, min(sent, 60.0 * self._usual) - lost)
+            self._late_until = now + min(ago or 60.0, 60.0)
+        elif now > self._late_until:
+            self._late = 0.0
+        # Not lost, only late, and here all at once.
+        late = min(self._late, max(0.0, count - lost - self._usual))
+        self._late -= late
+        seen[-1][5] -= late
+        for second in silent if guessed else ():
+            second[3] *= max(0.0, 1.0 - max(known, late) / guessed)
+
+    def lost(self, now, span=SPAN_S, late=False):
+        """Percent of the messages that did not arrive, or None. With `late`
+        also those that only have not arrived yet."""
         seen = [s for s in self._seen if now - s[0] <= span]
         arrived = sum(s[1] for s in seen)
-        lost = sum(s[2] for s in seen)
+        lost = sum(s[2] + s[3] for s in seen) + (self._late if late else 0.0)
         if len(seen) < 3 or arrived + lost <= 0:
             return None
         return 100.0 * lost / (arrived + lost)
@@ -607,32 +794,80 @@ class ScreenData:
     """
 
     REDUCED_HZ = 1.0            # the lowest that Settings offers
-    LOOK_S = 5.0
+    LOOK_S = 20.0
     AGAIN_S = 6.0
     TRIES = 5
+    BLIND_TRIES = 3             # where it cannot be seen to be done
+    ARRIVES_S = 1.0             # the request, and what comes of it
+    SURE, SURER = 2.0, 3.0      # to say it, and to say the opposite after
 
     def __init__(self):
-        self._at = {"attitude": deque(maxlen=200),
-                    "position": deque(maxlen=200)}
+        self._at = {"attitude": deque(maxlen=2000),
+                    "position": deque(maxlen=2000)}
+        self._still = deque(maxlen=20)  # (from, to) when nothing came
         self.reset()
 
     def reset(self):
         """At the rates in Settings, and nothing asked for from here."""
+        for at in self._at.values():
+            at.clear()
+        self._still.clear()
         self.reduced = False
         self.taken = None           # None: not known yet
+        self.unseen = False         # and it cannot be seen here
         self.tries = 0
         self.asked_at = None
+        self._since = None          # what came from then on counts
         self.taken_at = None
         self.lost_before = None
         self._normal = {}
 
+    def told(self):
+        """How it is, for Claude."""
+        if self.asked_at is None or self.taken and not self.reduced:
+            return "normal"
+        if self.taken:
+            return "reduced by the pilot"
+        return "the pilot asked for %s, %s" % (
+            "less" if self.reduced else "the normal again",
+            "not known yet whether the plane does so" if self.taken is None
+            else "but the plane still sends %s" % (
+                "more" if self.reduced else "less"))
+
+    STILL_S = 3.0
+
     def heard(self, what, now):
+        last = max((at[-1] for at in self._at.values() if at), default=now)
+        if now - last > self.STILL_S:
+            self._still.append((last, now))
         self._at[what].append(now)
 
-    def rate(self, what, now, span, lost):
-        """How often the aircraft sends it, the lost ones counted in."""
-        n = sum(1 for t in self._at[what] if now - t <= span)
-        return n / span / (1.0 - min(lost or 0.0, 95.0) / 100.0)
+    def _with_all(self, since):
+        """The same moment, or an earlier one: from before a silence on, if
+        what was held back in it may be coming still. It would look like a
+        higher rate otherwise."""
+        for begun, ended in reversed(self._still):
+            if begun < since < ended + (ended - begun):
+                since = begun
+        return since
+
+    @staticmethod
+    def _open_for(since, now, lost):
+        """For how many of these seconds the link let them through. None: it
+        cannot be told. `lost` gives the percent lost in so many seconds."""
+        part = lost(now - since - 0.5)      # of whole seconds
+        return None if part is None else (
+            (now - since) * (1.0 - min(part, 99.0) / 100.0))
+
+    def _speaks_for(self, what, normal, since, open_s):
+        """How clearly what came says that it is sent at the reduced rate
+        and not at the normal one: below 0 it says the opposite. (The
+        logarithm of how many times as likely it is; 2 is 7 times.)"""
+        came = sum(1 for t in self._at[what] if t >= since)
+        if not came:
+            return 0.0          # it does not come at all: that is no rate
+        return ((normal - self.REDUCED_HZ) * open_s
+                - came * math.log(normal / self.REDUCED_HZ))
 
     @classmethod
     def can_reduce(cls, rates):
@@ -641,29 +876,48 @@ class ScreenData:
                     or position > cls.REDUCED_HZ)
 
     def ask(self, reduced, rates, now, lost):
-        """The button. `rates` are those in Settings."""
+        """The button. `rates` are those in Settings, and `lost` gives the
+        percent lost in so many seconds."""
         if reduced and not self.reduced:
-            self.lost_before = lost
+            self.lost_before = lost(LinkQuality.SPAN_S)
             attitude, position, full = rates
-            # With full telemetry the rate is the aircraft's own.
-            self._normal = (
-                {w: self.rate(w, now, 2 * self.LOOK_S, lost)
-                 for w in self._at} if full
-                else {"attitude": attitude, "position": position})
+            self._normal = {"attitude": attitude, "position": position}
+            if full:
+                # The rate is the aircraft's own.
+                since = max(now - self.LOOK_S, min(
+                    (at[0] for at in self._at.values() if at), default=now))
+                open_s = self._open_for(since, now,
+                                        lambda _span: lost(self.LOOK_S))
+                self._normal = {
+                    what: sum(1 for t in at if t >= since) / open_s
+                    for what, at in self._at.items()} if open_s else {}
         self.reduced = bool(reduced)
         self.taken = self.taken_at = None
+        self.unseen = False
         self.tries = 1
-        self.asked_at = now
+        self.asked_at = self._since = now
 
     def tick(self, now, lost):
         """Once a second. True: ask the aircraft once more."""
         if self.asked_at is None or now - self.asked_at < self.AGAIN_S:
             return False
-        # Once it is seen to, a longer look: it is not to go to and fro.
-        taken = self._is_taken(
-            now, lost, self.LOOK_S * (1 if self.taken is None else 2))
+        taken = self._is_taken(now, lost)
         if taken is None:
-            return False
+            if self.taken is not None or self.unseen or not any(
+                    at and now - at[-1] < 3.0 for at in self._at.values()):
+                return False
+            # Seen by a rate that so few come of that it takes long, or by
+            # none. Asked twice does no harm.
+            known = bool(self._seen_by())
+            if known and now - self.asked_at < self.LOOK_S:
+                return False
+            if self.tries >= (self.TRIES if known else self.BLIND_TRIES):
+                self.unseen = True
+                return False
+            self.tries += 1
+            self.asked_at = now
+            return True
+        self.unseen = False
         if taken:
             if not self.taken:
                 self.taken_at = now
@@ -672,27 +926,47 @@ class ScreenData:
             return False
         if self.taken is None and self.tries < self.TRIES:
             self.tries += 1
-            self.asked_at = now
+            self.asked_at = self._since = now
             return True
         self.taken = False
         return False
 
-    def _is_taken(self, now, lost, span):
-        """Whether both come as asked. None: it cannot be told."""
-        told = []
-        for what, normal in self._normal.items():
-            if normal < 1.5 * self.REDUCED_HZ:
-                continue                # no difference that could be seen
-            rate = self.rate(what, now, span, lost)
-            if rate <= 0:
-                return None             # nothing is heard at all
-            told.append((rate < (normal + self.REDUCED_HZ) / 2.0)
-                        == self.reduced)
-        return all(told) if told else None
+    def _seen_by(self):
+        """Those that come clearly more often as is normal than reduced."""
+        return {what: normal for what, normal in self._normal.items()
+                if normal is not None and normal >= 1.5 * self.REDUCED_HZ}
+
+    def _is_taken(self, now, lost):
+        """Whether both come as asked. None: it cannot be told yet."""
+        since = max(self._since + self.ARRIVES_S, self._with_all(
+            now - self.LOOK_S * (2 if self.taken is None else 1)))
+        open_s = self._open_for(since, now, lost)
+        if open_s is None:
+            return None
+        told = [self._speaks_for(what, normal, since, open_s)
+                * (1.0 if self.reduced else -1.0)
+                for what, normal in self._seen_by().items()]
+        if not told:
+            return None
+        if min(told) <= -(self.SURER if self.taken else self.SURE):
+            return False
+        return True if min(told) >= (
+            self.SURER if self.taken is False else self.SURE) else None
 
 
-def nearby(contacts, lat, lon, amsl_m, within_km=20.0, most=4):
-    """The nearest aircraft as (km, compass word, name, metres higher)."""
+def pressure_height(amsl_m, qnh):
+    """The height that an altimeter set to 1013.25 hPa shows there, or None:
+    aircraft send theirs by that, whatever the weather. `qnh` is worked out
+    in mavlink_link.py from what the plane's own barometer says."""
+    if amsl_m is None or not qnh:
+        return None
+    here = qnh * (1.0 - 0.0065 * amsl_m / 288.15) ** 5.255
+    return 288.15 / 0.0065 * (1.0 - (here / 1013.25) ** (1.0 / 5.255))
+
+
+def nearby(contacts, lat, lon, height_m, within_km=20.0, most=4):
+    """The nearest aircraft as (km, compass word, name, metres higher).
+    `height_m`: the plane's own, by the pressure (pressure_height)."""
     found = []
     for c in contacts:
         north = math.radians(c["lat"] - lat)
@@ -710,8 +984,8 @@ def nearby(contacts, lat, lon, amsl_m, within_km=20.0, most=4):
         word = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")[
             int((course + 22.5) // 45) % 8]
         feet = c.get("alt_baro")
-        higher = (feet * 0.3048 - amsl_m
-                  if isinstance(feet, (int, float)) and amsl_m is not None
+        higher = (feet * 0.3048 - height_m
+                  if isinstance(feet, (int, float)) and height_m is not None
                   else None)
         found.append((km, word, c.get("flight") or c.get("hex") or "unknown",
                       higher))
@@ -722,12 +996,16 @@ def nearby(contacts, lat, lon, amsl_m, within_km=20.0, most=4):
 class Helper:
     """What the helper knows. The main window tells it; it asks nobody."""
 
-    def __init__(self):
+    def __init__(self, load=None, save=None):
+        """`load` gives the settings and `save` keeps one, for what the pilot
+        types in the Battery window."""
         self.log = OrderLog()
         self.quality = LinkQuality()
         self.screen = ScreenData()
         self.flight = FlightLog()       # for a question to Claude
+        self.watch = Watch(load, save)  # weather and battery
         self.contacts = None
+        self.qnh = None                 # hPa
         self.fault = ""
 
     def hear(self, text):
@@ -737,6 +1015,7 @@ class Helper:
         now = time.monotonic()
         self.log.on_vehicle(mode, armed, now)
         self.flight.on_vehicle(mode, armed, now)
+        self.watch.on_beat(now)
 
     def on_text(self, text):
         """A line of the message log."""
@@ -749,10 +1028,55 @@ class Helper:
     READINGS = {"dist_home": "away", "battery_remaining": "percent",
                 "battery_voltage": "volts", "battery_mah": "used"}
 
+    # The colours of the vibration and of the position estimate.
+    COLOUR_NAMES = {"vibe_color": "vibration", "ekf_color": "estimate"}
+
     def on_status(self, status):
         for key, name in self.READINGS.items():
             if status.get(key, "--") != "--":
                 self.on_reading(name, status[key])
+        if status.get("qnh", "--") != "--":
+            self.qnh = float(status["qnh"])
+        for key, name in self.COLOUR_NAMES.items():
+            if key in status:
+                self.on_reading(name, {"white": 0, "yellow": 1}.get(
+                    status[key], 2))
+        if "ekf_placed" in status:
+            self.on_reading("placed", status["ekf_placed"])
+
+    def on_power(self, amps, used):
+        self.on_reading("amps", amps)
+        self.watch.on_power(amps, used, time.monotonic())
+
+    def on_called(self, state):
+        """What the aircraft calls its own battery."""
+        self.watch.on_called(state, time.monotonic())
+
+    def on_wind(self, speed):
+        self.watch.on_wind(speed, time.monotonic())
+        if (self.watch.facts or {}).get("flying"):
+            # On the ground it is a guess of the plane's.
+            self.on_reading("wind", speed)
+
+    def on_gps(self, fix, satellites, hdop):
+        for name, value in (("fix", fix), ("satellites", satellites),
+                            ("hdop", hdop)):
+            if value >= 0:
+                self.on_reading(name, value)
+
+    def on_sensors(self, present, enabled, health):
+        self.on_reading("faulty", present & enabled & ~health)
+
+    def on_setting(self, name, value):
+        self.watch.on_setting(name, value)
+
+    def on_facts(self, facts):
+        """Once a second: `facts` gives what only the main window knows of
+        battery and mission. Back come the settings to be read from the
+        aircraft, if any, and a warning to be said aloud, or ""."""
+        now = time.monotonic()
+        self.watch.look(facts(), now)
+        return self.watch.to_read(now), self.watch.to_say(now)
 
     def on_altitude_answer(self, accepted):
         self.log.on_altitude_answer(accepted, time.monotonic())
@@ -769,9 +1093,12 @@ class Helper:
         now = time.monotonic()
         self.quality.add(stats, now)
         self.log.tick(now)
-        self.flight.on_second(self.quality.lost(now), self.quality.links, now)
+        silent = (stats.get("heard_ago") or 0.0) >= self.quality.SILENT_S
+        self.flight.on_second(None if silent else self.quality.lost(now),
+                              self.quality.links, now,
+                              stats.get("heard_ago"))
         return self.screen.tick(
-            now, self.quality.lost(now, ScreenData.LOOK_S))
+            now, lambda span: self.quality.lost(now, span, late=True))
 
     def on_screen_message(self, what):
         self.screen.heard(what, time.monotonic())
@@ -781,7 +1108,8 @@ class Helper:
 
     def ask_screen_data(self, reduced, rates):
         now = time.monotonic()
-        self.screen.ask(reduced, rates, now, self.quality.lost(now))
+        self.screen.ask(reduced, rates, now,
+                        lambda span: self.quality.lost(now, span))
 
     def settings_taken(self):
         """OK in Settings: from now on those rates are asked for."""
@@ -790,8 +1118,10 @@ class Helper:
     def link_closed(self):
         self.log.link_closed(time.monotonic())
         self.flight.link_closed(time.monotonic())
+        self.watch.clear()
         self.quality.clear()
         self.screen.reset()
+        self.qnh = None
 
 
 class HelperWindow(QDialog):
@@ -805,11 +1135,15 @@ class HelperWindow(QDialog):
     SHOWN = 20
     NEAR_KM = 20.0
 
-    def __init__(self, helper, look, parent=None, claude=None):
+    def __init__(self, helper, look, parent=None, claude=None, voice=None,
+                 number_box=None):
         """`look` gives what only the main window knows, as a dict:
         connected, heard_ago, rates, adsb (off, silent, elsewhere or on),
-        lat, lon, amsl - the last three None while they are not fresh.
-        `claude` is on or off (claude_online.Claude), or not there at all."""
+        lat, lon, amsl - the last three None while they are not fresh - and
+        last, where it was heard last.
+        `claude` is on or off (claude_online.Claude), or not there at all.
+        `voice` (conditions_windows.Voice) brings the panel for weather and
+        battery, and `number_box` is what its numbers are typed into."""
         super().__init__(parent)
         self._helper = helper
         self._look = look
@@ -833,10 +1167,9 @@ class HelperWindow(QDialog):
             QPushButton:hover { background: #474b51; }
             QPushButton:disabled { background: #26282c; color: #6b7178;
                                    border-color: #3a3d42; }
-        """)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 10, 10)
-        outer.setSpacing(8)
+        """ + SCROLL)
+        page = Page(self)
+        outer = page.outer
 
         link = panel(outer, "Link to the plane")
         self.word = QLabel()
@@ -895,12 +1228,20 @@ class HelperWindow(QDialog):
         self.air.setMinimumHeight(66)
         air.addWidget(self.air)
 
+        self.conditions = None
+        if voice is not None:
+            self.conditions = Conditions(self, outer, helper.watch, look,
+                                         voice, number_box)
+            self.resize(440, min(690, free_height(self)))
         self.claude = None
         if claude is not None:
             self.claude = ClaudePanel(self, outer, claude, helper, look)
+            self.claude.asked = self._wake
+            if self.conditions is not None:
+                self.conditions.claude = self.claude
 
-        note = QLabel("The helper never flies the plane. All it can ask the plane "
-                      "for is less screen data.")
+        note = QLabel("The helper never flies the plane. It can ask for less "
+                      "screen data and read settings.")
         note.setObjectName("small")
         note.setWordWrap(True)
         outer.addWidget(note)
@@ -922,20 +1263,36 @@ class HelperWindow(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self.conditions is not None:
+            self.conditions.opened()
         self.refresh()
         self._timer.start()
 
     def hideEvent(self, event):
-        self._timer.stop()
         super().hideEvent(event)
+        if self.conditions is not None:
+            self.conditions.closed()
+        self._rest()
+
+    def _wake(self):
+        """Asked in the Battery or the Weather window, this one closed."""
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _rest(self):
+        """Closed there is nothing to draw. But an answer that Claude is
+        still asked for opens by itself, as the pilot wanted it."""
+        if self.claude is None or self.claude.claude.question is None:
+            self._timer.stop()
 
     def shut(self):
         """MavGCS closes, and a fault here must not keep it from that."""
-        try:
-            if self.claude is not None:
-                self.claude.shut()
-        except Exception:
-            traceback.print_exc()
+        for part in (self.claude, self.conditions):
+            try:
+                if part is not None:
+                    part.shut()
+            except Exception:
+                traceback.print_exc()
         self.close()
 
     # ---- drawing ----
@@ -953,12 +1310,15 @@ class HelperWindow(QDialog):
         self._draw_advice(known, now)
         self._draw_orders()
         self._draw_air(known)
-        if self.claude is not None:
+        for part in (self.claude, self.conditions):
             try:
-                self.claude.refresh(now)
+                if part is not None:
+                    part.refresh(now)
             except Exception as exc:
                 self._helper.fault = (self._helper.fault
                                       or type(exc).__name__)
+        if not self.isVisible():
+            self._rest()
 
     def _draw_link(self, known, now):
         quality = self._helper.quality
@@ -999,8 +1359,17 @@ class HelperWindow(QDialog):
         elif not known["connected"]:
             text = "Connect to the plane first."
         elif not alive:
-            text = ("Nothing is heard from the plane."
-                    + (" Screen data is reduced." if screen.reduced else ""))
+            text = "Nothing is heard from the plane." + (
+                "" if not screen.reduced else " Screen data is reduced."
+                if screen.taken else " Less screen data was asked for.")
+        elif screen.unseen:
+            text = ("Asked the plane %d times for %s screen data. It cannot "
+                    "be seen from here whether it does so. You can press it "
+                    "again." % (
+                        screen.tries, "less" if screen.reduced else "normal"))
+            normal = known["connected"]
+            reduce_ = screen.reduced or (
+                quality.weak and screen.can_reduce(known["rates"]))
         elif screen.reduced and screen.taken is None:
             text = "Asked the plane for less screen data..."
         elif screen.reduced and screen.taken:
@@ -1068,7 +1437,8 @@ class HelperWindow(QDialog):
                     "the aircraft near it.")
         else:
             rows = nearby(self._helper.contacts, known["lat"], known["lon"],
-                          known["amsl"], self.NEAR_KM)
+                          pressure_height(known["amsl"], self._helper.qnh),
+                          self.NEAR_KM)
             if rows:
                 self.air.setText("<br>".join(
                     "%s &nbsp; %.1f km %s &nbsp; %s" % (

@@ -356,6 +356,9 @@ from terrain_provider import (TerrainRadarWorker, WaypointTerrainWorker,
 from adsb_provider import AdsbWorker
 from ai_helper import Helper, HelperWindow, ScreenData
 from claude_online import Claude
+from conditions import repeats
+from conditions_windows import Voice
+from dark_theme import always_dark
 from tile_cache import TileCacheServer
 from fpv_view import FpvView
 from app_paths import (data_dir, is_frozen, load_settings,
@@ -4276,8 +4279,8 @@ class ConnectionPanel(QGroupBox):
             "color: #b39ddb; font-size: 9px; padding: 2px 3px;")
         self.helper_btn.setToolTip(
             "How good the link is, what became of your commands, and the "
-            "aircraft nearby. It never flies the plane: all it can ask for "
-            "is less screen data.")
+            "aircraft nearby. It never flies the plane: it can only ask for "
+            "less screen data, and read settings.")
         # Not in the row of fields the Tab key goes through either.
         self.helper_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.helper_btn.clicked.connect(self.helper_requested)
@@ -5019,8 +5022,9 @@ class MainWindow(QMainWindow):
         self.connection_panel = ConnectionPanel(*self._split_connection_string(connection_string))
         # The AI Helper: what it knows, from the start, and its window, once
         # it is asked for.
-        self._helper = Helper()
+        self._helper = Helper(load_settings, save_setting)
         self._helper_window = None
+        self._voice = Voice()       # for its warnings; silent until ticked
         # The meter lives on the connection panel, beside the buttons
         # it belongs with; this is how the handler reaches it.
         self.link_stats_label = self.connection_panel.link_stats_label
@@ -5067,6 +5071,12 @@ class MainWindow(QMainWindow):
         self._wp_bearing = None
         # Can it still get home on what is left in the pack?
         self._return_home = ReturnHomeEstimator()
+        # For the AI Helper: see _in_the_air.
+        self._beats_untold = 0      # heartbeats since one said if it flies
+        self._seems_in_air = False
+        # For the helper's figures: what the aircraft has at a waypoint that
+        # was made another kind on the map since. By its id.
+        self._sent_cmds, self._aboard_cmds = {}, {}
         # SYS_STATUS's own remaining-percent figure, shown beneath the
         # verdict. Not an input to it: the estimate works in mAh, which
         # is the honest unit, while this is the autopilot's own reading.
@@ -5696,6 +5706,7 @@ class MainWindow(QMainWindow):
 
     def on_flying(self, flying):
         self._return_home.set_flying(flying)
+        self._beats_untold = 0
 
     def on_battery_limits(self, capacity_mah, low_mah):
         self._return_home.set_limits(capacity_mah, low_mah)
@@ -6736,6 +6747,7 @@ class MainWindow(QMainWindow):
         if "armed" in status_dict:
             armed = status_dict["armed"] == "YES"
             self._armed = armed
+            self._beats_untold += 1
             self._lost_armed = False
             self.arm_panel.set_armed_state(armed)
             self._update_vehicle_state_label()
@@ -6907,6 +6919,24 @@ class MainWindow(QMainWindow):
     def _on_helper_text(self, text, _severity):
         self._tell_helper("on_text", text)
 
+    def _on_helper_power(self, amps, consumed_mah):
+        self._tell_helper("on_power", amps, consumed_mah)
+
+    def _on_helper_battery(self, state):
+        self._tell_helper("on_called", state)
+
+    def _on_helper_wind(self, _direction, speed):
+        self._tell_helper("on_wind", speed)
+
+    def _on_helper_gps(self, fix_type, sats, hdop):
+        self._tell_helper("on_gps", fix_type, sats, hdop)
+
+    def _on_helper_sensors(self, present, enabled, health):
+        self._tell_helper("on_sensors", present, enabled, health)
+
+    def _on_helper_setting(self, name, value):
+        self._tell_helper("on_setting", name, value)
+
     def _on_helper_target(self, bearing_deg, distance_m):
         self._tell_helper("on_target", bearing_deg, distance_m)
 
@@ -6918,7 +6948,7 @@ class MainWindow(QMainWindow):
         if self._helper_window is None:
             self._helper_window = HelperWindow(
                 self._helper, self._helper_look, self,
-                Claude(load_settings, save_setting))
+                Claude(load_settings, save_setting), self._voice, NumberBox)
             self._helper_window.screen_data_requested.connect(
                 self.on_helper_screen_data)
         window = self._helper_window
@@ -6930,7 +6960,7 @@ class MainWindow(QMainWindow):
         """What the helper's window asks for each time it is drawn."""
         fix = self._last_fix
         fresh = (self.link is not None and self._placed and fix is not None
-                 and time.time() - fix["at"] < 5.0)
+                 and abs(time.time() - fix["at"]) < 5.0)
         lat, lon = (fix["lat"], fix["lon"]) if fresh else (None, None)
         near = (lat, lon) if fresh else (self._last_lat, self._last_lon)
         return {
@@ -6941,7 +6971,97 @@ class MainWindow(QMainWindow):
                 near[0] or 0.0, near[1] or 0.0, HelperWindow.NEAR_KM),
             "lat": lat, "lon": lon,
             "amsl": self._last_amsl_alt if fresh else None,
+            "last": (self._last_lat, self._last_lon),
         }
+
+    def _in_the_air(self, height, speed):
+        """Whether the aircraft flies, for the helper's figures. After a
+        failsafe its heartbeats say CRITICAL, in the air and on the ground:
+        connected only then, on_flying never hears that it flies. So by its
+        height and speed. The estimate on the map goes on as it was."""
+        way = self._return_home
+        if way.flying or not self._armed or self._beats_untold < 2:
+            self._seems_in_air = False
+            return way.flying
+        fast = max(speed or 0.0, way.airspeed_mps or 0.0)
+        if height is not None:
+            # Off a hill it flies below where it took off as well.
+            if height > 10.0 and fast > 5.0 or (speed or 0.0) > 8.0:
+                self._seems_in_air = True
+            elif height < 5.0 and (speed or 0.0) < 2.0:
+                self._seems_in_air = False
+        return self._seems_in_air
+
+    def _helper_facts(self):
+        """What the weather and battery windows go by. The way home is the
+        estimate on the map (ReturnHomeEstimator): read here, not changed."""
+        way = self._return_home
+        now = time.monotonic()
+
+        def fresh(name):
+            last = self._helper.flight.reading(name)
+            return None if last is None or now - last[1] > 15.0 else last[0]
+        fix = self._last_fix
+        at = ((fix["lat"], fix["lon"]) if self._placed and fix is not None
+              and abs(time.time() - fix["at"]) < 10.0 else None)
+        height = fresh("height")
+        flying = self._in_the_air(height, fresh("speed"))
+        aboard = bool(self._sent_mission) and (
+            flying or not self._waypoint_queue)
+        mission = self._sent_mission if aboard else self._waypoint_queue
+
+        def as_aboard(wp):
+            cmd = wp.get("cmd", "WAYPOINT")
+            return self._aboard_cmds.get(wp["id"], cmd) if aboard else cmd
+
+        def point(number, wp):
+            """As the aircraft has it: one dragged or made another kind since
+            is not sent. And what an item that was read says of how long it
+            circles there."""
+            read, cmd = wp.get("read"), as_aboard(wp)
+            return wp.get("aboard_at", (wp["lat"], wp["lon"])) + (
+                cmd, wp.get("seq", number),
+                read["raw"][2] if read and read["cmd"] == cmd else ())
+        return {
+            "heard_ago": self.link.heard_ago() if self.link else None,
+            "flying": flying, "airspeed": way.airspeed_mps,
+            "capacity": way.capacity_mah, "low_mah": way.reserve_mah,
+            "used": way.consumed_mah, "amps": way.average_amps(),
+            "dist": way.dist_home_m, "home_bearing": way.home_bearing_deg,
+            "near": (way.dist_home_m is not None
+                     and way.dist_home_m < way.MIN_DISTANCE_M),
+            "too_windy": way.too_windy_for(way.home_bearing_deg),
+            "need": way.needed_mah(), "home_speed": way.groundspeed_home(),
+            "wind_from": way.wind_from_deg, "wind": way.wind_speed_mps,
+            "height": height, "volts": fresh("volts"),
+            "at": at, "home": self._home_pos, "seq": self._mission_seq,
+            "takeoff": self._home_alt_amsl,
+            "kind": "plane" if aboard else "drawn",
+            "points": [point(i + 1, wp) for i, wp in enumerate(mission)],
+            "moved": any(wp.get("aboard_at", (wp["lat"], wp["lon"]))
+                         != (wp["lat"], wp["lon"])
+                         or as_aboard(wp) != wp.get("cmd", "WAYPOINT")
+                         for wp in mission),
+            "more": any(wp.get("before") or wp.get("after")
+                        for wp in mission),
+            "jumps": [item["seq"] for wp in mission for item in
+                      list(wp.get("before", ())) + list(wp.get("after", ()))
+                      if repeats(item)],
+            "over": self.link is not None and self.link.mission_over,
+            "restarts": self.link.restarts if self.link else 0,
+        }
+
+    def _helper_second(self):
+        """Once a second, for those two windows. Settings are only read, and
+        only while one of them is open or warnings are to be said."""
+        wanted = self._tell_helper("on_facts", self._helper_facts)
+        if wanted is None:
+            return
+        names, warning = wanted
+        if names:
+            self.link.ask_settings(names)
+        if warning:
+            self._voice.say(warning)
 
     def on_helper_screen_data(self, reduced):
         """Reduce screen data, or Back to normal, pressed in its window."""
@@ -7722,8 +7842,10 @@ class MainWindow(QMainWindow):
             # Sent just before the link stopped, delivered just after:
             # it would put back the figures Disconnect has just cleared.
             return
-        if self._tell_helper("on_stats", stats):
+        if self._tell_helper("on_stats", dict(
+                {"heard_ago": self.link.heard_ago()}, **stats)):
             self._ask_screen_data()
+        self._helper_second()
         links = stats.get("links") or []
         if len(links) >= 2:
             # Several links to the aircraft: every one of them on the same
@@ -7996,8 +8118,11 @@ class MainWindow(QMainWindow):
             if wp["id"] == int(wp_id):
                 if wp.get("cmd") == cmd:
                     return
+                was = wp.get("cmd", "WAYPOINT")
                 wp["cmd"] = cmd
                 sent = wp in self._sent_mission
+                if sent:
+                    self._aboard_cmds.setdefault(wp["id"], was)
                 self.on_command_feedback(
                     "Waypoint set to %s" % self.WAYPOINT_CMD_NAMES[cmd]
                     + (" - press Update to send it" if sent else "")
@@ -8256,6 +8381,7 @@ class MainWindow(QMainWindow):
         than by pressing send, so a failed upload stays flagged."""
         self._start_undo = self._start_before = None
         self._mission_unconfirmed = False
+        self._aboard_cmds = dict(self._sent_cmds)
         for wp in self._sent_mission:
             # One dragged on since it was sent is not where the map has it.
             sent_to = wp.pop("sent_to", None)
@@ -8361,6 +8487,8 @@ class MainWindow(QMainWindow):
 
     def _note_sent_to(self):
         """Where each waypoint was as the mission left for the aircraft."""
+        self._sent_cmds = {wp["id"]: wp.get("cmd", "WAYPOINT")
+                           for wp in self._sent_mission}
         for wp in self._sent_mission:
             wp["sent_to"] = (wp["lat"], wp["lon"])
 
@@ -8425,11 +8553,14 @@ class MainWindow(QMainWindow):
         self.link.vfr_update.connect(self.on_vfr)
         self.link.vfr_update.connect(self._on_helper_speed)
         self.link.battery_power_update.connect(self.on_battery_power)
+        self.link.battery_power_update.connect(self._on_helper_power)
+        self.link.battery_state_update.connect(self._on_helper_battery)
         self.link.battery_limits_update.connect(self.on_battery_limits)
         self.link.battery_state_update.connect(self.on_battery_state)
         self.link.flying_update.connect(self.on_flying)
         self.link.home_distance_update.connect(self.on_home_distance)
         self.link.wind_update.connect(self.on_wind)
+        self.link.wind_update.connect(self._on_helper_wind)
         self.link.status_update.connect(self.on_status)
         self.link.mission_uploaded.connect(self.on_mission_uploaded)
         self.link.mission_start_failed.connect(self.on_mission_start_failed)
@@ -8438,6 +8569,9 @@ class MainWindow(QMainWindow):
         self.link.mode_pending.connect(self.mode_panel.set_pending_mode)
         self.link.status_text_update.connect(self.messages_panel.add_message)
         self.link.sensor_health_update.connect(self.sensor_panel.set_health)
+        self.link.sensor_health_update.connect(self._on_helper_sensors)
+        self.link.gps_quality_update.connect(self._on_helper_gps)
+        self.link.setting_read.connect(self._on_helper_setting)
         self.link.gps_quality_update.connect(self.sensor_panel.set_gps_quality)
         self.link.fence_uploaded.connect(self.on_fence_uploaded)
         self.link.fence_enabled_update.connect(self.on_fence_enabled)
@@ -8764,6 +8898,7 @@ class MainWindow(QMainWindow):
             summary.close()
         if self._helper_window is not None:
             self._helper_window.shut()
+        self._voice.shut()
         if self.link is not None:
             self.link.stop()
         self.vehicle_terrain_worker.wind_down()
@@ -8997,6 +9132,7 @@ def main():
               "%dx%d this was drawn for)"
               % ((scale,) + screen + DESIGN_SCREEN_POINTS))
     app = QApplication(sys.argv)
+    always_dark(app)
     window = MainWindow(connection_string)
     window.keep_position_in(data_dir() / "last_position.json")
     window.showMaximized()

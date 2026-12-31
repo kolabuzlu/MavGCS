@@ -335,6 +335,8 @@ class LinkHealth:
 
     def tick(self, now):
         """Once a second: loss and rate over the last few seconds."""
+        if self._window and now < self._window[-1][0]:
+            self._window.clear()        # the PC's clock was set back
         self._window.append((now, self.received, self.seq.lost))
         while (len(self._window) > 1
                and now - self._window[0][0] > self.LOSS_WINDOW_S):

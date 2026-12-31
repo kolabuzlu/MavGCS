@@ -5,10 +5,11 @@ and then only when a button is pressed; and nothing here can do anything to
 the aircraft. Text goes out and text comes back. Claude is given no tools,
 nothing in this file knows the link, and an answer is only ever shown.
 
-What is sent is one text, built by what_happened() or flight_report() and
-kept as it went, so that the pilot can read every word of it. No coordinates,
-home or waypoints, no name, no parameters and no aircraft nearby: clean()
-takes out what a message of the aircraft may say of these.
+What is sent is one text, built by what_happened(), flight_report() or
+opinion() and kept as it went, so that the pilot can read every word of it. No
+coordinates, home or waypoints, no name and no aircraft nearby: clean() takes
+out what a message of the aircraft may say of these. Of its parameters only
+opinion() tells any: the cruise speed and those of the battery warning.
 
 Plain HTTPS from Python's own library, as for the maps and the update check:
 Anthropic's own package needs a newer Python than the Mac build has.
@@ -66,8 +67,13 @@ def model_named(model_id):
     return next((m for m in MODELS if m.id == model_id), None)
 
 
-def money(cents):
-    """What was paid, as it is said."""
+def money(cents, at_least=False):
+    """What was paid, as it is said. `at_least`: that is not all of it, and
+    how much more is not known."""
+    if at_least:
+        return "cost not known" if cents < 1.0 else "at least " + (
+            "%d cent%s" % (cents, "" if int(cents) == 1 else "s")
+            if cents < 100.0 else "%.2f dollars" % (int(cents) / 100.0))
     if cents < 0.95:
         return "under 1 cent"
     if cents < 99.5:
@@ -103,8 +109,11 @@ _HIDDEN = [(re.compile(p), instead) for p, instead in (
 def clean(text, names=()):
     """The text without a place, an address or a board's own number."""
     text = " ".join(str(text).split())
-    for n, name in enumerate(names, 1):
-        text = text.replace(name, "link %d" % n)
+    if names:
+        # The longest first, and whole: COM3 is not a part of COM36.
+        text = re.sub("(?:%s)(?!\\d)" % "|".join(
+            re.escape(n) for n in sorted(names, key=len, reverse=True)),
+            lambda found: "link %d" % (names.index(found.group()) + 1), text)
     for pattern, instead in _HIDDEN:
         text = pattern.sub(instead, text)
     return text
@@ -121,7 +130,9 @@ class FlightLog:
 
     EVERY_S = 10.0          # one line of figures
     FRESH_S = 5.0           # older than this is not how it is now
+    SILENT_S = 10.0         # as many heartbeats as this are not lost singly
     BEFORE_S = 120.0        # of a flight's report, from before it was armed
+    TWO_S = 120.0           # not heard so long, it may have landed meanwhile
 
     def __init__(self):
         self.messages = deque(maxlen=800)   # (when, clock, text)
@@ -131,6 +142,13 @@ class FlightLog:
         self.start = self.end = None        # of the last flight
         self.started = self.ended = ""      # and by the clock
         self.joined = False                 # it was under way already
+        self._beat = None                   # the last heartbeat:
+        self._beat_clock = ""               # when, and by the clock
+        self._heard = None                  # and the last of anything
+        self._heard_clock = ""
+        self._until = None                  # known to be armed so long
+        self._unsure = False                # armed or disarmed unheard
+        self.gap = None     # (seconds, from, to), the longest of a flight
         self.version = ""
         self._mode = self._armed = None
         self._now = {}                      # name: (when, value)
@@ -149,42 +167,70 @@ class FlightLog:
         self.events.append((now, self.clock(), text))
 
     def on_vehicle(self, mode, armed, now):
+        beat, self._beat = self._beat, now
+        before, self._beat_clock = self._beat_clock, self.clock()
+        self._heard, self._heard_clock = now, self._beat_clock
+        # Whatever is new after a silence came at some time of it.
+        silent = beat is not None and now - beat > self.SILENT_S
+        since = (" (or before: no heartbeat since %s)" % before if silent
+                 else "")
         if self._armed is None:
             self._event("MavGCS heard the plane: %s, mode %s" % (
                 "armed" if armed else "disarmed", mode), now)
         else:
             if mode != self._mode:
-                self._event("mode %s" % mode, now)
+                self._event("mode %s%s" % (mode, since), now)
             if armed != self._armed:
-                self._event("armed" if armed else "disarmed", now)
+                self._event(("armed" if armed else "disarmed") + since, now)
         flying = self.start is not None and self.end is None
         if armed and not flying:
             self.start, self.started = now, self.clock()
             self.end, self.ended = None, ""
             self.joined = self._armed is None
+            self._unsure = silent and not self.joined
+            if self._unsure:
+                self.started = "between %s and %s (no heartbeat)" % (
+                    before, self.started)
             self._best, self._first, self._last = {}, {}, {}
+            self.gap = None
+        elif armed and beat is not None and now - beat >= max(
+                self.TWO_S, self.gap[0] if self.gap else 0.0):
+            self.gap = now - beat, before, self._beat_clock
         elif not armed and flying:
             self.end, self.ended = now, self.clock()
+            if silent:
+                self._unsure = True
+                self.ended = "between %s and %s (no heartbeat)" % (
+                    before, self.ended)
+        if armed:
+            self._until = now
         self._mode, self._armed = mode, bool(armed)
 
     def on_text(self, text, now):
         found = re.match(r"(Ardu\w+ V[\d.]+\S*)", text)
         if found:
             self.version = found.group(1)
-        found = re.match(r"Link: adding (.+)$", text)
+        # With one link only, its name comes with nothing else.
+        found = (re.match(r"Link: adding (.+)$", text) or re.match(
+            r"Link: (.+) is (?:already connected|the only link - .+)$", text))
         if found and found.group(1) not in self.links:
             self.links.append(found.group(1))
         self.messages.append((now, self.clock(), text))
 
     def on_reading(self, name, value, now):
-        """height, speed, away, percent, volts or used, as it is heard."""
+        """height, speed, away, percent, volts, used, amps, wind, and how the
+        sensors are (see _sensors), as it is heard."""
         self._now[name] = (now, value)
+        self._heard, self._heard_clock = now, self.clock()
         if self.start is not None and self.end is None:
             self._first.setdefault(name, value)
             self._last[name] = value
             self._best[name] = max(value, self._best.get(name, value))
 
-    def on_second(self, lost, links, now):
+    def on_second(self, lost, links, now, heard_ago=None):
+        if heard_ago is not None and heard_ago < 1.0:
+            # Something else came, that brings no figure.
+            self._heard, self._heard_clock = now, self.clock()
         for link in links:
             name = link.get("label")
             if name and name not in self.links:
@@ -212,7 +258,56 @@ class FlightLog:
 
 _SHOWN = (("height", "%d m above home"), ("away", "%d m from home"),
           ("speed", "%d m/s over ground"), ("percent", "battery %d %%"),
-          ("volts", "%.1f V"))
+          ("volts", "%.1f V"), ("amps", "%.1f A"),
+          ("wind", "%d m/s of wind, as the plane measures it"))
+
+_FIXES = ("no GPS", "no position", "2D only", "3D", "3D with correction",
+          "RTK, not settled", "RTK")
+
+# MAV_SYS_STATUS_SENSOR: what the plane calls faulty, of those in use.
+_SENSORS = ((0x1, "gyro"), (0x2, "accelerometer"), (0x4, "compass"),
+            (0x8, "barometer"), (0x10, "airspeed sensor"), (0x20, "GPS"),
+            (0x100, "rangefinder"), (0x10000, "RC receiver"),
+            (0x200000, "position estimate (AHRS)"),
+            (0x400000, "terrain data"), (0x1000000, "logging"))
+
+# Told by the plane in the same way, and no fault of a sensor.
+_LIMITS = ((0x100000, "the plane says that the geofence is breached"),
+           (0x2000000, "the plane says that its battery is low by its own "
+            "limit, or that the battery monitor does not work"))
+
+
+def _sensors(log, now):
+    """How the sensors are, as far as the plane has just said."""
+    def fresh(name):
+        last = log.reading(name)
+        # The slowest of these come every few seconds.
+        return None if last is None or now - last[1] > 15.0 else last[0]
+    told = []
+    fix, satellites, hdop = map(fresh, ("fix", "satellites", "hdop"))
+    if fix is not None:
+        told.append("GPS: " + ", ".join(
+            [_FIXES[int(fix)] if int(fix) < len(_FIXES) else "3D"]
+            + ([] if satellites is None else ["%d satellites" % satellites])
+            + ([] if hdop is None else ["HDOP %.1f" % hdop])))
+    for name, words in (
+            ("vibration", ("vibration: low", "vibration: raised (over 30)",
+                           "vibration: too high (over 60)")),
+            ("estimate", ("position estimate (EKF): good",
+                          "position estimate (EKF): uncertain",
+                          "position estimate (EKF): bad"))):
+        value = fresh(name)
+        if value is not None:
+            told.append(words[int(value)] if value or name != "estimate"
+                        or fresh("placed") != 0 else
+                        "position estimate (EKF): without a fixed position "
+                        "now, so where the plane is may be wrong")
+    faulty = fresh("faulty")
+    if faulty is not None:
+        told.append("sensors the plane calls faulty: " + (", ".join(
+            name for bit, name in _SENSORS if int(faulty) & bit) or "none"))
+        told += [said for bit, said in _LIMITS if int(faulty) & bit]
+    return ["", "THE SENSORS"] + (told or ["not heard now"])
 
 
 def _plane(log, known, now):
@@ -234,10 +329,11 @@ def _plane(log, known, now):
         if last is None:
             continue
         age = now - last[1]
-        value = last[0] if name == "volts" else round(last[0])
+        value = last[0] if name in ("volts", "amps") else round(last[0])
         told.append(words % value + (
             "" if age <= log.FRESH_S else " (%.0f s old)" % age))
     lines.append(", ".join(told) or "no figures of height, speed or battery")
+    lines += _sensors(log, now)
     lines += ["", "THE LINK"]
     if not known.get("connected"):
         lines.append("closed")
@@ -250,8 +346,7 @@ def _plane(log, known, now):
             heard))
         if len(known.get("links") or ()) > 1:
             lines.append("%d links to the plane" % len(known["links"]))
-        lines.append("screen data: " + (
-            "reduced by the pilot" if known.get("reduced") else "normal"))
+        lines.append("screen data: " + known.get("screen_data", "normal"))
     return lines
 
 
@@ -259,7 +354,7 @@ def _figures(rows, most):
     """The figures as lines, no more than `most`: of those that are taken
     together the last is told, with the worst loss among them."""
     lines = ["mode; m above home; m from home; m/s over ground; battery %; "
-             "messages lost %.  - is: not heard"]
+             "A; m/s of wind; satellites; messages lost %.  - is: not heard"]
     if not rows:
         return lines + ["none"]
     step = (len(rows) + most - 1) // most
@@ -268,7 +363,8 @@ def _figures(rows, most):
         _, clock, mode, values = part[-1]
         losses = [r[3]["lost"] for r in part if r[3].get("lost") is not None]
         told = ["-" if values.get(n) is None else "%d" % round(values[n])
-                for n in ("height", "away", "speed", "percent")]
+                for n in ("height", "away", "speed", "percent", "amps",
+                          "wind", "satellites")]
         told.append("%d" % round(max(losses)) if losses else "-")
         lines.append("%s %s; %s" % (clock, clean(mode or "-"),
                                     "; ".join(told)))
@@ -333,21 +429,51 @@ def what_happened(log, orders, known, now, minutes=5):
     return _text(question, log, orders, known, now, since, now, 15, 60)
 
 
+def opinion(log, orders, known, now, told):
+    """The question about weather and battery. `told` are the lines of
+    conditions.Watch.told(): worked out by MavGCS, and without a place."""
+    question = (
+        "Give the pilot your opinion on the weather and the battery for this "
+        "flight: can it go on, or begin, as it is; what is its weakest point; "
+        "and until when does that hold. 150 words or less. MavGCS has worked "
+        "out what stands under THE BATTERY, THE MISSION and THE WIND AND THE "
+        "WEATHER: use those figures as they are. Its rule for the wind is its "
+        "own: take care over a third of the cruise speed, better not over "
+        "half of it. What the plane measures counts more than the forecast."
+        "\n\n" + "\n".join(told))
+    return _text(question, log, orders, known, now, now - 300.0, now, 15, 60)
+
+
 def flight_report(log, orders, known, now):
     """The last flight as a whole, or None if there was none."""
     if log.start is None:
         return None
     until = now if log.end is None else log.end
-    flight = "THE FLIGHT\n%s %s, %s, %d min %d s" % ((
+    # Longer than that without a heartbeat it is not known to be armed yet.
+    silent = log.end is None and now - log._beat > log.SILENT_S
+    since = (("armed when last heard at %s, not heard since"
+              % log._heard_clock) if now - log._heard > log.SILENT_S
+             and log._heard - log._beat <= log.SILENT_S
+             else "armed by its last heartbeat at %s" % log._beat_clock)
+    flight = "THE FLIGHT\n%s %s, %s, %s%d min %d s" % ((
         "armed already when MavGCS connected," if log.joined else "armed",
-        log.started, "still armed at %s" % log.clock() if log.end is None
-        else "disarmed %s" % log.ended)
-        + divmod(int(until - log.start), 60))
+        log.started, "disarmed %s" % log.ended if log.end is not None
+        else since if silent else "still armed at %s" % log.clock(),
+        "at least " if silent or log._unsure else "")
+        + divmod(int((log._until if silent or log._unsure else until)
+                     - log.start), 60))
+    if log.gap is not None:
+        flight += ("\nno heartbeat was heard for %d min, from %s to %s. It "
+                   "was armed before and after that. If it landed and took "
+                   "off again meanwhile, these are two flights" % (
+                       log.gap[0] // 60, log.gap[1], log.gap[2]))
     best, first, last = log._best, log._first, log._last
     told = [words % best[name] for name, words in (
         ("height", "highest %.0f m above home"),
         ("away", "farthest %.0f m from home"),
-        ("speed", "fastest %.0f m/s over ground")) if name in best]
+        ("speed", "fastest %.0f m/s over ground"),
+        ("amps", "highest current %.0f A"),
+        ("wind", "strongest wind %.0f m/s")) if name in best]
     for name, words in (
             ("percent", "battery %.0f %% at the start, %.0f %% as last heard"),
             ("volts", "%.1f V at the start, %.1f V as last heard")):
@@ -373,19 +499,32 @@ def proper_key(text):
     return text if re.match(r"[\x21-\x7e]{20,400}$", text) else ""
 
 
+MACOS = sys.platform == "darwin"
+
+
+def system():
+    """Whose password store it is, for the pilot."""
+    return "macOS" if MACOS else "Windows"
+
+
 class KeyStore:
     """The pilot's own key: in Windows' password store (the Credential
-    Manager), for this Windows user only. On another system it is held until
-    MavGCS closes, and the Set up window says so."""
+    Manager) or in the Mac's Keychain, for this user only. On another system
+    it is held until MavGCS closes, and the Set up window says so."""
 
     NAME = "MavGCS - Claude API key"
 
     def __init__(self, name=NAME):
         self._name = name
         self._held = ""
-        self.lasting = sys.platform == "win32"
+        self.lasting = MACOS or sys.platform == "win32"
+        self.locked = False     # there is one, but macOS keeps it from us
 
     def where(self):
+        if MACOS:
+            return ("It is kept in this Mac's own Keychain, not in a MavGCS "
+                    "file. After a new version of MavGCS, macOS wants it "
+                    "typed once more.")
         if self.lasting:
             return ("It is kept in this computer's own password store, not "
                     "in a MavGCS file.")
@@ -393,12 +532,15 @@ class KeyStore:
                 "not in a file.")
 
     def read(self):
-        return self._held or self._store(_windows_read) or ""
+        found = self._held or self._store(
+            _mac_read if MACOS else _windows_read)
+        self.locked = found is False
+        return found or ""
 
     def keep(self, key):
         """True if it will still be there the next time MavGCS starts."""
         self._held = ""
-        if self._store(_windows_write, key):
+        if self._store(_mac_write if MACOS else _windows_write, key):
             return True
         self._held = key
         return False
@@ -406,14 +548,15 @@ class KeyStore:
     def remove(self):
         """True if nothing is left of it."""
         self._held = ""
-        return not self.lasting or bool(self._store(_windows_delete))
+        return not self.lasting or bool(self._store(
+            _mac_delete if MACOS else _windows_delete))
 
     def _store(self, what, *args):
         if not self.lasting:
             return None
         try:
             return what(self._name, *args)
-        except Exception:       # a Windows without it is one without a key
+        except Exception:       # a system without it is one without a key
             return None
 
 
@@ -482,6 +625,118 @@ def _windows_delete(name):
                 or ctypes.get_last_error() == NOT_FOUND)
 
 
+MISSING = -25300                # errSecItemNotFound
+
+
+def _mac_entry(name):
+    """The app and MavGCS from source are two programs to macOS, and neither
+    may read, change or remove what the other has put there."""
+    return name if getattr(sys, "frozen", False) else name + " (from source)"
+
+
+def _mac_keychain(name, call, key=None):
+    """One call to the Mac's Keychain (Security framework, SecItem), about
+    the entry of this name and no other: (what macOS answers, the key read).
+
+    macOS lets only the very program that put a key there read it, and would
+    ask the pilot for the Mac's password after every new version of MavGCS.
+    No question of macOS is to come up over a flight: it is told not to ask,
+    and refuses instead."""
+    import ctypes
+    ref, number = ctypes.c_void_p, ctypes.c_int32
+    where = "/System/Library/Frameworks/%s.framework/%s"
+    core = ctypes.CDLL(where % (("CoreFoundation",) * 2))
+    safe = ctypes.CDLL(where % (("Security",) * 2))
+    refs, flag = ctypes.POINTER(ref), ctypes.c_ubyte
+    for function, answer, takes in (
+            (core.CFStringCreateWithCString, ref,
+             (ref, ctypes.c_char_p, ctypes.c_uint32)),
+            (core.CFDataCreate, ref, (ref, ctypes.c_char_p, ctypes.c_long)),
+            (core.CFDataGetLength, ctypes.c_long, (ref,)),
+            (core.CFDataGetBytePtr, ref, (ref,)),
+            (core.CFDictionaryCreate, ref,
+             (ref, refs, refs, ctypes.c_long, ref, ref)),
+            (core.CFRelease, None, (ref,)),
+            (safe.SecItemAdd, number, (ref, refs)),
+            (safe.SecItemCopyMatching, number, (ref, refs)),
+            (safe.SecItemDelete, number, (ref,)),
+            (safe.SecKeychainGetUserInteractionAllowed, number,
+             (ctypes.POINTER(flag),)),
+            (safe.SecKeychainSetUserInteractionAllowed, number, (flag,))):
+        function.restype, function.argtypes = answer, takes
+    made = []
+
+    def ours(thing):
+        if not thing:
+            raise MemoryError
+        made.append(thing)
+        return thing
+
+    def text(words):
+        return ours(core.CFStringCreateWithCString(
+            None, words.encode("utf-8"), 0x08000100))       # UTF-8
+
+    def of(library, constant):
+        return ref.in_dll(library, constant).value
+
+    try:
+        told = [(of(safe, "kSecClass"), of(safe, "kSecClassGenericPassword")),
+                (of(safe, "kSecAttrService"), text(_mac_entry(name))),
+                (of(safe, "kSecAttrAccount"), text("MavGCS"))]
+        if call == "add":
+            held = key.encode("ascii")
+            told.append((of(safe, "kSecValueData"), ours(
+                core.CFDataCreate(None, held, len(held)))))
+        elif call == "read":
+            told.append((of(safe, "kSecReturnData"),
+                         of(core, "kCFBooleanTrue")))
+        row = ref * len(told)
+        asked = ours(core.CFDictionaryCreate(
+            None, row(*(pair[0] for pair in told)),
+            row(*(pair[1] for pair in told)), len(told),
+            *(ctypes.addressof(ctypes.c_char.in_dll(
+                core, "kCFTypeDictionary%sCallBacks" % part))
+              for part in ("Key", "Value"))))
+        may_ask, found = flag(1), ref()
+        safe.SecKeychainGetUserInteractionAllowed(ctypes.byref(may_ask))
+        if safe.SecKeychainSetUserInteractionAllowed(0):
+            raise OSError("macOS might ask the pilot")
+        try:
+            if call == "add":
+                return safe.SecItemAdd(asked, None), ""
+            if call == "delete":
+                return safe.SecItemDelete(asked), ""
+            answer = safe.SecItemCopyMatching(asked, ctypes.byref(found))
+        finally:
+            safe.SecKeychainSetUserInteractionAllowed(may_ask)
+        if answer or not found.value:
+            return answer or MISSING, ""
+        ours(found.value)
+        return 0, ctypes.string_at(
+            core.CFDataGetBytePtr(found),
+            core.CFDataGetLength(found)).decode("ascii", "replace")
+    finally:
+        for thing in made:
+            core.CFRelease(thing)
+
+
+def _mac_read(name):
+    """The key; "" if there is none; False if there is, but not for us."""
+    answer, key = _mac_keychain(name, "read")
+    return proper_key(key) if answer == 0 else (
+        "" if answer == MISSING else False)
+
+
+def _mac_write(name, key):
+    """A new entry each time: one that an older version made could not be
+    changed, only taken away."""
+    return _mac_delete(name) and _mac_keychain(name, "add", key)[0] == 0
+
+
+def _mac_delete(name):
+    return _mac_keychain(name, "delete")[0] in (0, MISSING)
+
+
 # ---- asking ----------------------------------------------------------------
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -500,6 +755,10 @@ IN_TIME = "Claude did not answer in time."
 NO_WORD = "Claude ended without a word of an answer."
 NOT_REACHED = "Claude could not be reached."
 CUT_OFF = "The internet was lost half-way. This is as far as it came."
+BROKE_OFF = "Claude broke off half-way. This is as far as it came."
+TOO_SLOW = ("This took too long and was stopped half-way. This is as far as "
+            "it came.")
+BUSY = "Claude is too busy just now. Try again in a minute."
 TOO_LONG = "The answer became too long and stops here."
 
 
@@ -539,7 +798,7 @@ def _refusal(status, answer):
     if status == 429:
         return "Too many questions just now. Try again in a minute."
     if status >= 500:
-        return "Claude is too busy just now. Try again in a minute."
+        return BUSY
     return "Claude refused the question (%d)%s" % (
         status, ": " + words if words else ".")
 
@@ -579,6 +838,7 @@ class Question:
         self.note = ""          # what is wrong with the one there is
         self.answered_by = model
         self.tokens = [0, 0]
+        self.at_least = False   # the last count of them never came
         self.done = False
         self.dropped = False
 
@@ -628,7 +888,7 @@ class Question:
             if isinstance(error, (OSError, urllib.error.URLError)):
                 raise NotAsked(_trouble(error))
             raise NotAsked(NOT_REACHED)
-        ended, stop = False, None
+        ended, stop, cut, nothing = False, None, CUT_OFF, NOT_REACHED
         try:
             with reply:
                 for line in reply:
@@ -648,7 +908,11 @@ class Question:
                     elif kind == "message_delta":
                         stop = event["delta"].get("stop_reason") or stop
                         self._count(event.get("usage"))
+                        self.at_least = "output_tokens" not in (
+                            event.get("usage") or ())
                     elif kind == "error":
+                        # Theirs, by its kind: overloaded, mostly.
+                        cut, nothing = BROKE_OFF, BUSY
                         break
                     elif kind == "message_stop":
                         ended = True
@@ -657,6 +921,8 @@ class Question:
             if not self.answer:
                 raise NotAsked(_trouble(error) if isinstance(error, OSError)
                                else NOT_REACHED)
+            if isinstance(error, (socket.timeout, TimeoutError)):
+                cut = TOO_SLOW
         self.answer = self.answer.strip()
         if stop == "refusal":
             self.answer = ""
@@ -664,15 +930,16 @@ class Question:
         if not self.answer:
             raise NotAsked("Claude's answer became too long to give."
                            if stop == "max_tokens" else NO_WORD if ended
-                           else NOT_REACHED)
+                           else nothing)
         if not ended:
-            self.note = CUT_OFF
+            self.note = cut
         elif stop not in ("end_turn", "stop_sequence"):
             self.note = TOO_LONG
 
     def _begun(self, message):
         self.answered_by = model_named(message.get("model")) or self.model
         self._count(message.get("usage"))
+        self.at_least = True        # what it writes is counted at the end
 
     def _count(self, usage):
         for i, name in enumerate(("input_tokens", "output_tokens")):
@@ -802,17 +1069,24 @@ class Claude:
     def today(self):
         """(answers, cents) of today."""
         kept = self._today
-        if (isinstance(kept, list) and len(kept) == 3
+        if (isinstance(kept, list) and len(kept) in (3, 4)
                 and kept[0] == time.strftime("%Y-%m-%d")
                 and all(isinstance(v, (int, float)) for v in kept[1:])):
             return int(kept[1]), float(kept[2])
         return 0, 0.0
+
+    def today_cost(self):
+        """In words. One answer that was cut off, and it is "at least"."""
+        return money(self.today()[1], self.today() != (0, 0.0)
+                     and self._today[3:] == [True])
 
     def _pay(self, asked, answered):
         """What Anthropic counted, whether an answer came of it or not."""
         if asked.tokens == [0, 0]:
             return
         answers, cents = self.today()
+        before = self._today[3:] if (answers, cents) != (0, 0.0) else []
         self._today = [time.strftime("%Y-%m-%d"), answers + answered,
-                       round(cents + asked.cents(), 4)]
+                       round(cents + asked.cents(), 4)] + (
+                           [True] if asked.at_least else before)
         self._save(self.TODAY, self._today)
