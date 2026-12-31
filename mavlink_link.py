@@ -792,7 +792,7 @@ class MavlinkLink(QThread):
         self._opened = []               # from the opening threads
         self._chooser = multilink.LinkChooser()
         self._links_eval_at = 0.0
-        self._links_hb_at = 0.0
+        self._links_hb_at = float("-inf")   # by time.monotonic()
         self._links_log_at = 0.0
         self._link_bytes_last = None    # (connection, time, rx, tx)
         # State for values MAVLink doesn't hand us directly - we compute
@@ -1229,7 +1229,7 @@ class MavlinkLink(QThread):
                 else f"Connection failed: {e}")
             return
 
-        last_heartbeat_sent = 0.0
+        last_heartbeat_sent = float("-inf")
 
         while self._running:
             # Announce ourselves as a GCS once a second. For WiFi bridges
@@ -1238,8 +1238,12 @@ class MavlinkLink(QThread):
             # what makes the module start unicasting telemetry back to us -
             # it's listening on UDP and won't send anything until it has
             # received a packet from our address.
-            now = time.time()
-            if now - last_heartbeat_sent > 1.0:
+            #
+            # Paced by a clock that nobody sets. The PC's own was set back
+            # by N seconds in flight, and the aircraft heard nothing from
+            # here for N seconds: enough for its GCS failsafe, where on.
+            now, beat = time.time(), time.monotonic()
+            if beat - last_heartbeat_sent > 1.0:
                 try:
                     with self._send_lock:
                         self.master.mav.heartbeat_send(
@@ -1249,7 +1253,7 @@ class MavlinkLink(QThread):
                         )
                 except Exception:
                     pass
-                last_heartbeat_sent = now
+                last_heartbeat_sent = beat
 
             # Several links: links asked for, links opened, heartbeats on
             # the ones not in use, and which one should be. Returns at once
@@ -2643,13 +2647,14 @@ class MavlinkLink(QThread):
             self._set_choice(connection_string, now)
         if not self._multi:
             return
-        if now - self._links_hb_at >= 1.0:
+        beat = time.monotonic()
+        if beat - self._links_hb_at >= 1.0:
             # The loop's own heartbeat goes out on the link in use; the
             # rest need theirs too. The aircraft's GCS failsafe hears a
             # ground station on ANY link, so the link in use dying does
             # not trip it while another is alive - and a WiFi or LTE
             # bridge sends nothing until it has heard from us.
-            self._links_hb_at = now
+            self._links_hb_at = beat
             for link in self._links:
                 if link is self._active_link or link.conn is None:
                     continue
