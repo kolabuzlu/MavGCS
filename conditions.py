@@ -551,6 +551,10 @@ class Watch:
         self._called = (now, state)
 
     def on_wind(self, speed, now):
+        if not math.isfinite(speed):    # the aircraft does not know it
+            self._wind_at = None
+            self._winds.clear()
+            return
         self._wind_at = now
         self._winds.append((now, speed))
         while self._winds[0][0] < now - 60.0:

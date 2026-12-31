@@ -318,6 +318,7 @@ import html
 import itertools
 import json
 import re
+import struct
 import time
 import traceback
 import weakref
@@ -2383,13 +2384,18 @@ class ParametersDialog(QDialog):
         text = item.text().strip()
         try:
             value = float(text)
-        except ValueError:
+            if not math.isfinite(value):
+                raise ValueError(text)      # "nan" and "inf" are, to Python
+            struct.pack("<f", value)        # as it is sent: may be too large
+        except (ValueError, OverflowError) as wrong:
             # Not a number. Put the vehicle's value back rather than
             # leaving something unsendable in the cell.
             self._set_cell(item, format_param_value(original, ptype), original)
             self._edits.pop(name, None)
             self._mark_row(item.row(), False)
-            self.status_label.setText("%s: not a number - left unchanged" % name)
+            self.status_label.setText("%s: %s - left unchanged" % (
+                name, "too large a number" if isinstance(wrong, OverflowError)
+                else "not a number"))
             self._refresh_write_button()
             return
         if ptype in PARAM_INT_TYPES:
@@ -6653,6 +6659,14 @@ class MainWindow(QMainWindow):
         self._flight_stats.on_vfr(airspeed, groundspeed, climb, throttle)
 
     def on_wind(self, direction, speed):
+        if not (math.isfinite(direction) and math.isfinite(speed)):
+            # The aircraft says that it does not know: as before the first.
+            self.horizon.set_wind(None, None)
+            self.map_view.forget_wind()
+            self._return_home.set_wind(None, None)
+            self.telemetry.set_value("wind_dir_deg", "--")
+            self.telemetry.set_value("wind_speed_mps", "--")
+            return
         self.horizon.set_wind(direction, speed)
         self.map_view.set_wind(direction, speed)
         self._flight_stats.on_wind(speed)
@@ -7933,7 +7947,8 @@ class MainWindow(QMainWindow):
                            - 2)
             manual = bool(stats.get("manual"))
             label.setTextFormat(Qt.TextFormat.RichText)
-            label.setText(multilink.link_line_html(links, room, manual))
+            label.setText(multilink.link_line_html(
+                links, room, manual, self._old_data_text(stats)))
             self.link_stats_label.setToolTip(
                 multilink.link_tooltip(links, manual))
             self.link_stats_label.setStyleSheet(
@@ -7949,14 +7964,23 @@ class MainWindow(QMainWindow):
         loss = stats.get("loss_pct", 0.0)
         # Nothing at all from the aircraft is not a loss of 0.0%.
         silent = stats.get("silent_s", 0.0)
+        old = self._old_data_text(stats)
         self.link_stats_label.setText(
             "RX %s  %.0f/s     TX %s     %s"
             % (_rate_text(rx), stats.get("rx_mps", 0.0), _rate_text(tx),
-               "no data %.0f s" % silent if silent else "loss %.1f%%" % loss))
+               "no data %.0f s" % silent if silent
+               else old or "loss %.1f%%" % loss))
         self.link_stats_label.setStyleSheet(
             "color: %s; font-size: 10px; font-family: %s;"
-            % ("#e6a23c" if silent or loss >= self.LINK_LOSS_WARN_PCT
+            % ("#e6a23c" if silent or old or loss >= self.LINK_LOSS_WARN_PCT
                else "#9aa4ad", MONO_FAMILY))
+
+    @staticmethod
+    def _old_data_text(stats):
+        """In place of the loss: the aircraft is heard, but something that is
+        shown has not come for so long. Messages says what."""
+        old = stats.get("old_s", 0.0)
+        return "old data %.0f s" % old if old else ""
 
     def _forget_parameters(self):
         """Drop the list, so nothing on screen outlives the vehicle."""

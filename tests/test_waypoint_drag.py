@@ -127,7 +127,8 @@ var fenceLegLayers = [], replacedLayers = [], legWarningLayers = [];
     + "\n".join(map(function_source, (
         "wireWaypointDrag", "showWaypointHeld", "holdWaypoint",
         "dragWaypoint", "dropWaypoint", "redrawRouteOf", "wpIsDirty",
-        "wpIsMoved", "noteMissionSending", "markMissionSent")))
+        "wpIsMoved", "noteMissionSending", "markMissionSent",
+        "lonBeside", "realLon")))
     + r"""
 var a = new Point(1, 1, 1, true), b = new Point(2, 2, 2, true);
 var c = new Point(3, 3, 3, false), d = new Point(4, 4, 4, false);

@@ -1152,13 +1152,18 @@ class WaypointTerrainWorker(QThread):
         if amsl1 is None or amsl2 is None:
             return None
         steps = int(min(self.LEG_MAX_SAMPLES, max(2, length / self.LEG_STEP_M)))
+        east = lon2 - lon1
+        if abs(east) > 180.0:           # over the 180 degree line
+            east -= math.copysign(360.0, east)
         worst = None
         for i in range(steps + 1):
             if not self._running:
                 break
             f = i / steps
             lat = lat1 + (lat2 - lat1) * f
-            lon = lon1 + (lon2 - lon1) * f
+            lon = lon1 + east * f
+            if abs(lon) > 180.0:
+                lon -= math.copysign(360.0, lon)
             ground = self._provider.elevation(lat, lon)
             if ground is None:
                 continue

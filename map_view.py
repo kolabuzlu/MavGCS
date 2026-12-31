@@ -944,7 +944,7 @@ new QWebChannel(qt.webChannelTransport, function(channel) {
 
 function flyToHere(lat, lon) {
     if (bridge) {
-        bridge.flyToHere(lat, lon);
+        bridge.flyToHere(lat, realLon(lon));
     }
 }
 
@@ -1144,7 +1144,7 @@ function wpIsMoved(m) {
     if (!m._wpSentAt) { return false; }
     var at = m.getLatLng();
     return Math.abs(at.lat - m._wpSentAt[0]) > 1e-10
-        || Math.abs(at.lng - m._wpSentAt[1]) > 1e-10;
+        || Math.abs(at.lng - lonBeside(m._wpSentAt[1], at.lng)) > 1e-10;
 }
 
 // What has just left for the vehicle, [[id, altitude, type, [lat, lon]], ...].
@@ -1461,7 +1461,7 @@ function setActiveWaypoint(id) {
 
 function waypointAdded(lat, lon, id) {
     if (bridge) {
-        bridge.waypointAdded(lat, lon, id);
+        bridge.waypointAdded(lat, realLon(lon), id);
     }
 }
 </script>
@@ -1662,6 +1662,25 @@ window.addEventListener('online', retryFailedTiles);
 setInterval(retryFailedTiles, TILE_RETRY_MS);
 
 var marker = null;
+
+// The map runs on past 180 degrees, where longitudes start again at -180.
+// What is drawn stays beside the aircraft, whichever side of that line it is
+// on, and what is handed on is a longitude again. Anywhere else each of
+// these gives back the very number it was given.
+function lonBeside(lon, other) {
+    var d = lon - other;
+    return Math.abs(d) <= 180 ? lon : lon - 360 * Math.round(d / 360);
+}
+function lonOnMap(lon) {
+    return marker ? lonBeside(lon, marker.getLatLng().lng) : lon;
+}
+function realLon(lon) { return lonBeside(lon, 0); }
+// [[lat, lon], ...] of one shape: beside each other, if nothing else.
+function placesOnMap(places) {
+    if (!places.length) { return places; }
+    var by = marker ? marker.getLatLng().lng : places[0][1];
+    return places.map(function (p) { return [p[0], lonBeside(p[1], by)]; });
+}
 var path = L.polyline([], {color: 'red', weight: 2}).addTo(map);
 // Every position update redraws the whole polyline, so an uncapped trail
 // costs more per update the longer you fly - measured at 0.12ms per update
@@ -1861,8 +1880,14 @@ var homePendingIcon = L.divIcon({
 // this is what the marker goes back to if the vehicle says no.
 var homeConfirmed = null;
 
+function placeHome(at) {
+    if (lonOnMap(at.lng) !== at.lng) {
+        homeMarker.setLatLng([at.lat, lonOnMap(at.lng)]);
+    }
+}
+
 function setHome(lat, lon) {
-    var ll = [lat, lon];
+    var ll = [lat, lonOnMap(lon)];
     if (homeMarker === null) {
         homeMarker = L.marker(ll, {icon: homeIcon, zIndexOffset: -500,
                                    interactive: true,
@@ -1873,7 +1898,7 @@ function setHome(lat, lon) {
             homeMarker.bindTooltip(
                 'Home change requested - waiting for the aircraft',
                 {direction: 'top', offset: [0, -14]});
-            if (bridge) { bridge.homeMoved(q.lat, q.lng); }
+            if (bridge) { bridge.homeMoved(q.lat, realLon(q.lng)); }
         });
     } else {
         homeMarker.setLatLng(ll);
@@ -1892,7 +1917,7 @@ function revertHome() {
     homeMarker.setIcon(homeIcon);
     var ll = homeMarker.getLatLng();
     homeMarker.bindTooltip('Home ' + ll.lat.toFixed(6) + ', ' +
-                           ll.lng.toFixed(6) + ' - drag to move it',
+                           realLon(ll.lng).toFixed(6) + ' - drag to move it',
                            {direction: 'top', offset: [0, -14]});
 }
 
@@ -2034,10 +2059,11 @@ var animDuration = 450;  // ms - tuned to sit comfortably above a 2-3 Hz update 
 var animHeadingFrom = 0, animHeadingTo = 0, currentHeading = 0;
 
 function updatePosition(lat, lon, heading) {
-    var latlng = [lat, lon];
+    var latlng = [lat, lonOnMap(lon)];
 
     if (marker === null) {
         marker = L.marker(latlng, {icon: droneIcon}).addTo(map);
+        if (homeMarker !== null) { placeHome(homeMarker.getLatLng()); }
         animFrom = latlng;
         animHeadingFrom = heading;
     } else {
@@ -2392,6 +2418,7 @@ function setHomeBearing(deg) {
     overlaysNeedRedraw();
 }
 
+function forgetWind() { windFrom = null; overlaysNeedRedraw(); }
 function setWind(fromDeg, speedMps) {
     windFrom = ((fromDeg % 360) + 360) % 360;
     windSpeed = speedMps;
@@ -2651,7 +2678,12 @@ function finishFence() {
         return;
     }
     if (fencePoints.length < 3) { return; }
-    bridge.fenceRequested(JSON.stringify(fencePoints));
+    // Whole: one that lies across the 180 degree line stays as drawn, and
+    // is refused by upload_fence.
+    var first = fencePoints[0][1], by = realLon(first) - first;
+    bridge.fenceRequested(JSON.stringify(fencePoints.map(function (p) {
+        return [p[0], p[1] + by];
+    })));
     setFenceDrawing(false);
 }
 
@@ -2738,7 +2770,8 @@ function setFenceAccepted(pts) {
         // Dashed until the aircraft confirms it is switched on. The
         // corners being accepted is not the same as the fence being
         // armed, and drawing both the same way would say it is.
-        fenceLive = L.polygon(pts, {color: '#ff9800', weight: 2,
+        fenceLive = L.polygon(placesOnMap(pts), {
+                                    color: '#ff9800', weight: 2,
                                     fillOpacity: 0.05,
                                     dashArray: '6,5'}).addTo(map);
         // A label that is always on, not a hover tooltip. Dashed-while-
@@ -2853,9 +2886,11 @@ function showReadMission(points) {
     }
     replacedLayers = [];
     sentLayers = [];
-    var places = [];
+    var places = placesOnMap(points.map(function (p) {
+        return [p[2], p[3]];
+    }));
     for (var j = 0; j < points.length; j++) {
-        places.push([points[j][2], points[j][3]]);
+        points[j][3] = places[j][1];
         sentLayers.push(readWaypoint(points[j]));
     }
     if (points.length) {
@@ -2913,7 +2948,8 @@ function showReadFence(zones) {
     if (!zones.length) { return; }
     var shapes = [];
     for (var i = 0; i < zones.length; i++) {
-        var kind = zones[i][0], places = zones[i][1], radius = zones[i][2];
+        var kind = zones[i][0], radius = zones[i][2];
+        var places = placesOnMap(zones[i][1]);
         var style = {color: '#ff9800', weight: 2, dashArray: '6,5',
                      fillOpacity: 0.05};
         if (kind === 'out') {
@@ -3025,7 +3061,10 @@ function addTerrainCorner(lat, lon) {
 
 function finishTerrainArea() {
     if (terrainPoints.length < 3 || !bridge) { return; }
-    bridge.terrainUploadRequested(JSON.stringify(terrainPoints));
+    // Whole: its corners stay beside each other.
+    var first = terrainPoints[0][1], by = realLon(first) - first;
+    bridge.terrainUploadRequested(JSON.stringify(
+        terrainPoints.map(function (p) { return [p[0], p[1] + by]; })));
 }
 
 function cancelTerrainArea() {
@@ -3114,7 +3153,7 @@ map.on('click', function(e) {
 
     var popupHtml =
         '<div style="text-align:center">' +
-        lat.toFixed(6) + ', ' + lon.toFixed(6) + '<br>' +
+        lat.toFixed(6) + ', ' + realLon(lon).toFixed(6) + '<br>' +
         '<button class="fly-to-btn" onclick="flyToHere(' + lat + ',' + lon + ')">' +
         'Fly to Here</button>' +
         '</div>';
@@ -3222,7 +3261,9 @@ function dropWaypoint() {
     if (allWaypointLayers.indexOf(press.m) < 0) { return; }
     refreshWpIcon(press.m);
     var at = press.m.getLatLng();
-    if (bridge) { bridge.waypointMoved(press.m._wpId, at.lat, at.lng); }
+    if (bridge) {
+        bridge.waypointMoved(press.m._wpId, at.lat, realLon(at.lng));
+    }
 }
 
 // The line through the waypoints of the route this one is of.
@@ -3457,11 +3498,12 @@ function setTerrainCacheStats(tiles, usedBytes, limitBytes) {
 // somewhere you are not currently looking.
 function showTarget(lat, lon) {
     clearTarget();
-    targetMarker = L.marker([lat, lon], {opacity: 0.85}).addTo(map);
+    var at = [lat, lonOnMap(lon)];
+    targetMarker = L.marker(at, {opacity: 0.85}).addTo(map);
     targetMarker.bindTooltip('Fly to ' + lat.toFixed(6) + ', ' + lon.toFixed(6),
                              {direction: 'top', offset: [0, -12]});
-    if (!map.getBounds().contains([lat, lon])) {
-        map.panTo([lat, lon]);
+    if (!map.getBounds().contains(at)) {
+        map.panTo(at);
     }
 }
 
@@ -3667,7 +3709,7 @@ function setAdsbEnabled(enabled) {
 function sendAdsbCenter() {
     if (!bridge) return;
     var c = map.getCenter();
-    bridge.adsbCenter(c.lat, c.lng);
+    bridge.adsbCenter(c.lat, realLon(c.lng));
 }
 
 // Throttled hard: while Follow UAV is on we call map.panTo() on EVERY
@@ -3757,14 +3799,14 @@ function renderAdsbContacts(contacts) {
         var key = ac.hex || callsign;
         seen[key] = true;
 
-        var m = adsbMarkers[key];
+        var m = adsbMarkers[key], at = [ac.lat, lonOnMap(ac.lon)];
         if (!m) {
-            m = L.marker([ac.lat, ac.lon], { icon: adsbIconFor(callsign) }).addTo(map);
+            m = L.marker(at, { icon: adsbIconFor(callsign) }).addTo(map);
             m.bindTooltip('', { direction: 'top', offset: [0, -14], className: 'adsb-tip' });
             m.bindPopup('');
             adsbMarkers[key] = m;
         } else {
-            m.setLatLng([ac.lat, ac.lon]);
+            m.setLatLng(at);
         }
 
         // Rotated the same way our own plane marker is (see _animateMarker):
@@ -4750,6 +4792,10 @@ class MapView(QWebEngineView):
         self._run_js(
             f"setWind({float(direction_from_deg)}, {float(speed_mps)});"
         )
+
+    def forget_wind(self):
+        """The wind is not known any more."""
+        self._run_js("forgetWind();")
 
     def set_turn_rate(self, deg_per_s: float):
         self._run_js(f"setTurnRate({float(deg_per_s)});")

@@ -137,6 +137,7 @@ function setFenceDrawing() {}
 function refreshFenceButtons() {}
 function trPx() { return [0, 0]; }
 var allWaypointLayers = [], sentLayers = [], waypointMarkers = [];
+var marker = null;
 var fenceMarkers = [], fencePoints = [], fenceShape = null, fenceLive = null;
 var fenceArmed = false, fenceNotSent = false, fenceInDoubt = false;
 var trFan = null, TR_HALF_ANGLE = 60;
@@ -149,7 +150,7 @@ NAMES = ("wpTypedAlt", "wpAltText", "wpFrameTag",
          "refreshActButton", "wpCanAct",
          "markMissionUnsent", "commitWaypoints", "uncommitWaypoints",
          "setFenceAccepted", "setFenceArmed", "setFenceFailed", "clearFence",
-         "takeFenceOff",
+         "takeFenceOff", "lonBeside", "placesOnMap", "realLon",
          "trBuildTerrainGeometry", "trApplyScale")
 TAGS = re.search(r"\nvar WP_FRAME_TAGS = .*?;", PAGE, re.S).group()
 engine = QJSEngine()
@@ -394,7 +395,8 @@ var clock = 1000, shown = null, places = [], followDrone = false,
     haveCentered = false, trackCourse = -1, currentCourse = 0,
     animCourseFrom = 0, animCourseTo = 0, lastMarkerDeg = null, rotWrites = 0,
     lastOverlayMs = -1e9, OVERLAY_INTERVAL_MS = 33, animDuration = 450,
-    marker = null, animFrom = null, animTo = null, animStartTime = 0,
+    marker = null, homeMarker = null, animFrom = null, animTo = null,
+    animStartTime = 0,
     overlaysSettled = false, animHeadingFrom = 0, animHeadingTo = 0,
     currentHeading = 0, noseOnly = false, weatherEnabled = false,
     droneIcon = null, map = {};
@@ -416,7 +418,7 @@ function pass(ms) {
 }
 ''')
 for name in ("overlaysNeedRedraw", "updatePosition", "updateHeading",
-             "_animateMarker"):
+             "_animateMarker", "lonBeside", "lonOnMap"):
     on_page(function_source(name))
 if not function_source("updateHeading"):
     on_page("function updateHeading() {}")

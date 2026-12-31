@@ -1023,6 +1023,12 @@ class MavlinkLink(QThread):
         self._heard_at = 0.0
         self._heard_mono = None         # the same, for heard_ago
         self._silent_since = None
+        # Of each kind in SHOWN_DATA: when it last came, and for how many
+        # seconds it could have come since and did not. See _note_old_data.
+        self._shown_at = {}
+        self._shown_missed = {}
+        self._shown_old = set()         # said to be old
+        self._old_looked = None
         # Kept so a failed upload can be tried again without making
         # the pilot draw the whole thing a second time.
         self._fence_retry_left = 0
@@ -1501,6 +1507,9 @@ class MavlinkLink(QThread):
                     # is certainly another aircraft (None).
                     self._heard_at = time.time()
                     self._heard_mono = time.monotonic()
+                    if mtype in self.SHOWN_DATA:
+                        self._shown_at[mtype] = self._heard_mono
+                        self._shown_missed[mtype] = 0.0
 
             if mtype == "FILE_TRANSFER_PROTOCOL":
                 # Belongs to the parameter transfer and to nothing else.
@@ -2150,6 +2159,11 @@ class MavlinkLink(QThread):
                 # (output = 360 - actual direction). That's the signature
                 # of a flipped sign on the East component - negating it
                 # here corrects it.
+                if not (math.isfinite(msg.wind_x)
+                        and math.isfinite(msg.wind_y)):
+                    # "NaN if unknown", and not whatever it was before.
+                    self.wind_update.emit(math.nan, math.nan)
+                    continue
                 speed = math.hypot(msg.wind_x, msg.wind_y)
                 bearing_toward = math.degrees(math.atan2(-msg.wind_y, msg.wind_x))
                 direction_from = (bearing_toward + 180) % 360
@@ -3530,6 +3544,8 @@ class MavlinkLink(QThread):
             # Drawn for one link only, opened again after a break. Each of
             # several says for itself that it is lost.
             "silent_s": self._note_silence(now) if len(out) == 1 else 0.0,
+            "old_s": self._note_old_data(
+                active.health.loss_pct if active else 0.0),
             "heard_ago": self.heard_ago(),
         })
 
@@ -3892,6 +3908,15 @@ class MavlinkLink(QThread):
         if len(vertices) < 3:
             self.command_feedback.emit(
                 "A fence needs at least three corners")
+            return False
+        if any(abs(lon) > 180.0 for _lat, lon in vertices):
+            # Longitudes start again there, and AC_PolyFence_loader::breached
+            # compares them as they are: seen in SITL, the aircraft inside
+            # such a fence was outside at once and flew home. Refused before
+            # the aircraft is asked to forget the fence it has.
+            self.command_feedback.emit(
+                "Fence not sent: it crosses the 180 degree longitude line, "
+                "and there the autopilot takes the aircraft to be outside")
             return False
         if not self._mission_type_supported():
             self.command_feedback.emit(
@@ -5396,6 +5421,56 @@ class MavlinkLink(QThread):
                 "last it sent" % silent, 4)
         return silent
 
+    # What the window shows, a kind for each stream of the aircraft: any of
+    # them can stop by itself, with the heartbeat going on.
+    SHOWN_DATA = {"GLOBAL_POSITION_INT": "position and height",
+                  "ATTITUDE": "attitude", "VFR_HUD": "speed",
+                  "SYS_STATUS": "battery"}
+    # Each comes once a second at the least, or every four while the
+    # aircraft sends its parameters.
+    OLD_AFTER_S = 10.0
+
+    def _note_old_data(self, loss_pct):
+        """For how long something that is shown has not come, though the
+        aircraft is heard, if that is too long. Once a second.
+
+        A heartbeat alone kept "loss 0.0%" and CONNECTED over numbers that
+        stood still: another ground station had stopped the aircraft's data
+        (2026-12-31).
+
+        Only what came before can be missing. A second counts for as much as
+        the radio lets through, but for a third at the least: half a minute
+        is too long however poor it is. One in which nothing is heard does
+        not count: a fade is for _note_silence to tell.
+        """
+        now = time.monotonic()
+        last, self._old_looked = self._old_looked, now
+        if last is None or not self._said_connected:
+            return 0.0
+        if (self.heard_ago() or 0.0) < 2.0:
+            counts = (min(now - last, 2.0)
+                      * max(1.0 - loss_pct / 100.0, 1.0 / 3.0))
+            for kind in self._shown_missed:
+                self._shown_missed[kind] += counts
+        old = {kind for kind, missed in self._shown_missed.items()
+               if missed >= self.OLD_AFTER_S}
+        if old - self._shown_old:
+            # Those that stopped together are said together.
+            old |= {kind for kind, missed in self._shown_missed.items()
+                    if missed >= self.OLD_AFTER_S - 3.0}
+            what = ("" if len(old) == len(self._shown_missed) else " (%s)"
+                    % ", ".join(name for kind, name in self.SHOWN_DATA.items()
+                                if kind in old))
+            self.status_text_update.emit(
+                "The aircraft is heard, but its data%s has not come for %.0f s"
+                " - what is shown is the last it sent"
+                % (what, now - min(self._shown_at[kind] for kind in old)), 4)
+        elif self._shown_old and not old:
+            self.status_text_update.emit(
+                "The aircraft's data is coming again", 6)
+        self._shown_old = old
+        return max((now - self._shown_at[kind] for kind in old), default=0.0)
+
     def _emit_link_stats(self, now):
         """What the radio is actually carrying, once a second.
 
@@ -5440,14 +5515,16 @@ class MavlinkLink(QThread):
         rx_b, tx_b, rx_p, tx_p, lost, errors = deltas
 
         arrived = rx_p + lost
+        loss = (100.0 * lost / arrived) if arrived else 0.0
         self.link_stats_update.emit({
             "rx_bps": rx_b / span,
             "tx_bps": tx_b / span,
             "rx_mps": rx_p / span,
             "tx_mps": tx_p / span,
-            "loss_pct": (100.0 * lost / arrived) if arrived else 0.0,
+            "loss_pct": loss,
             "errors": errors,
             "silent_s": self._note_silence(now),
+            "old_s": self._note_old_data(loss),
             "heard_ago": self.heard_ago(),
         })
 

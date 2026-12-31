@@ -112,7 +112,7 @@ said += lines_of("main.py", lambda f: isinstance(f, ast.Attribute)
 # About no order, or refused before it was one. "\0" stands for a value.
 ABOUT_NOTHING_SENT = (
     "Not connected - can't ", "\0", "A fence needs at least three corners",
-    "This link is MAVLink 1, which cannot carry a fence",
+    "This link is MAVLink 1, which cannot carry a fence", "Fence not sent: ",
     "An upload is already in progress", "A mission upload is already in",
     "Already reading from the aircraft", "No waypoints to upload",
     "Terrain following changed to ", "Still reading parameters - wait",

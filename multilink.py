@@ -122,7 +122,7 @@ def link_tooltip(links, manual=False) -> str:
 MANUAL_PREFIX = "manual"
 
 
-def link_line_html(links, max_chars=None, manual=False) -> str:
+def link_line_html(links, max_chars=None, manual=False, first="") -> str:
     """Every link on one line: which is in use, and how each is doing.
 
     Only used with two or more links. A single link keeps the line it has
@@ -139,8 +139,15 @@ def link_line_html(links, max_chars=None, manual=False) -> str:
     manual: the link was chosen by hand. Said first, in amber, so a
     ground station that will not switch for quality never looks like one
     that will - and counted in the room like everything else.
+
+    first: what is to be said before all that, in amber as well.
     """
     gap = "&nbsp;" * len(SEPARATOR)
+    if first:
+        lead = '<span style="color:%s">%s</span>%s' % (COLOUR_DOWN, first, gap)
+        room = (None if max_chars is None
+                else max(3, max_chars - len(first) - len(SEPARATOR)))
+        return lead + link_line_html(links, room, manual)
     if manual:
         lead = '<span style="color:%s">%s</span>%s' % (
             COLOUR_DOWN, MANUAL_PREFIX, gap)

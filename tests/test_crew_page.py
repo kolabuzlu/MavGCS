@@ -93,7 +93,7 @@ var document = {
     },
     createElementNS: element,
 };
-var onMap = [];
+var onMap = [], marker = null;
 var map = {
     removeLayer: function (l) {
         var at = onMap.indexOf(l);
@@ -147,7 +147,7 @@ VARIABLES = ("WP_FRAME_TAGS", "WP_CMD_BADGES", "WP_DRAFT", "WP_NO_TERRAIN",
              "apBehind", "apAhead", "apAmsl", "apSlope", "apHistory",
              "apMoved")
 FUNCTIONS = ("wpAltText", "wpAglText", "wpLandsTooHigh", "wpFrameTag", "wpIsDirty",
-             "wpIsMoved",
+             "wpIsMoved", "lonBeside", "lonOnMap",
              "waypointIcon", "refreshWpIcon", "refreshWaypointIcons",
              "setVehicleLacksTerrain", "noteMissionSending",
              "markMissionSent", "commitWaypoints", "uncommitWaypoints",
