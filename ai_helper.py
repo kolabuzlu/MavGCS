@@ -1113,6 +1113,11 @@ class Helper:
             self.fault = "%s: %s" % (type(fault).__name__, fault)
         return names, warning
 
+    def home_reach(self):
+        """What the gauge on the map shows, counted as the battery window
+        counts; or None."""
+        return self.watch.home_reach(time.monotonic())
+
     def on_altitude_answer(self, accepted):
         self.log.on_altitude_answer(accepted, time.monotonic())
 
@@ -1153,6 +1158,7 @@ class Helper:
     def closing(self):
         """MavGCS closes, maybe in the middle of a flight."""
         self.reach.keep()
+        self.watch.keep_level()
 
     def link_closed(self):
         self.log.link_closed(time.monotonic())

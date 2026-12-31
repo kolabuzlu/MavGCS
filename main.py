@@ -5732,17 +5732,26 @@ class MainWindow(QMainWindow):
             self.map_view.set_return_home("off", "", "", "")
             return
         state, need, have = self._return_home.verdict()
+        percent = self._battery_pct
+        # Counted together with the AI Helper's battery window, so that the
+        # two never tell different things (2026-12-31). Without the helper it
+        # is counted here, as before.
+        shared = self._tell_helper("home_reach")
+        if shared is not None:
+            have, percent = shared.have, shared.left or percent
+            if shared.state is not None:
+                state, need = shared.state, shared.need
         if state in ("off", "home"):
             # Deliberately not one of the three verdict colours: no
             # judgement has been made, and grey is the honest colour for
             # that.
             state, text = "unknown", "--"
         else:
-            text = self.RETURN_HOME_TEXT[state]
+            text = (shared and shared.text) or self.RETURN_HOME_TEXT[state]
         need_s = "--" if need is None else f"{need:.0f}"
         have_s = "--" if have is None else f"{have:.0f}"
         self.map_view.set_return_home(
-            state, text, f"{need_s} of {have_s} mAh", self._battery_pct)
+            state, text, f"{need_s} of {have_s} mAh", percent)
 
     def on_home_position(self, lat, lon, alt_amsl):
         self._home_pos = (lat, lon)     # marked in the exported KMZ too

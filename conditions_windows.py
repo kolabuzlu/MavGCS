@@ -685,6 +685,12 @@ class BatteryWindow(ConditionsWindow):
                 is not None else "the wind that the plane measured last"))
         if watch.typed and watch.fill < 100:
             told += "Counted from %d %%, as you typed. " % watch.fill
+        if r.within is not None and facts["low_mah"]:
+            told += ("The plane's own limit of %.0f mAh is taken off. "
+                     % facts["low_mah"])
+        if r.within is not None and r.long:
+            told += ("Half of the way home is kept once more, as that is "
+                     "more than your reserve. ")
         self.counted.setText(
             told + "Not counted: a climb on the way, circling before the "
             "landing, and a change of the wind.")
@@ -703,9 +709,13 @@ class BatteryWindow(ConditionsWindow):
                 "with a tailwind" if helps > 1.0 else "across a wind",
                 facts["wind"] * KMH)
         told = ("Home is %.1f km away%s. You make %.0f km/h, so it takes %s "
-                "and needs %.0f %%." % (
+                "and needs %.0f of %.0f mAh (%.0f %%)." % (
                     facts["dist"] / 1000.0, wind, r.speed * KMH,
-                    minutes(r.home_s), r.need))
+                    minutes(r.home_s), r.needs, r.have, r.need))
+        if r.rough:
+            told += " Only a rough figure%s, until it has flown level for " \
+                "20 seconds." % ("" if r.rough == "short" else
+                                 " while it is " + r.rough)
         if r.circling <= 0.0:
             return told
         circling = in_words(r.circling)

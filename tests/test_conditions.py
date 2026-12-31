@@ -656,9 +656,12 @@ note("what the plane itself keeps back counts, if it is more", near(
 edge = watching(facts())
 line = 4000.0 - 800.0 - edge.facts["need"]      # mAh used: just enough
 wobble = []
-for more in (-8.0, 4.0, -8.0, -60.0, -100.0):
-    edge.facts["used"] = line + more
-    wobble.append(edge.battery(1000.0).word)
+for step, more in enumerate((-8.0, 4.0, -8.0, -60.0, -100.0)):
+    for second in range(1, 8):          # a better word waits for five
+        at_ = 1000.0 + 7 * step + second
+        edge.on_power(10.0, line + more, at_)
+        edge.look(facts(used=line + more), at_)
+    wobble.append(edge.battery(at_).word)
 note("on the line it does not go back and forth", wobble == [
     "Turn back soon", "Turn back", "Turn back", "Turn back",
     "Turn back soon"], wobble)
@@ -1757,7 +1760,8 @@ tell(facts(points=[(40.63, 30.14, "WAYPOINT", 1),
 note("in the air", pack.flight.isVisible() and not pack.ground.isVisible()
      and all(s in texts(pack).replace("&nbsp;", " ") for s in (
          "58 %", "5 min", "44 %", "Home is 3.2 km away, against a wind of 24 "
-         "km/h. You make 55 km/h, so it takes about 3 min and needs 14 %.",
+         "km/h. You make 55 km/h, so it takes about 3 min and needs 580 "
+         "of 2320 mAh (14 %).",
          "it would be <b>1 min 50 s</b>")), pack.way_says.text())
 note("the wind it counts with is one of now", "the wind the plane measures now"
      in pack.counted.text(), pack.counted.text())

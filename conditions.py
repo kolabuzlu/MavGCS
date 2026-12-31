@@ -400,6 +400,11 @@ def _actions(settings):
             if settings[a] else "" for a in ACTIONS]
 
 
+# The gauge on the map: its colour, word, mAh for the way home, mAh there are,
+# and the per cent that are left if the plane's own figure is another one.
+HomeReach = namedtuple("HomeReach", "state text need have left")
+
+
 class Watch:
     """What is known of battery and wind, and what is to be said of it.
 
@@ -414,7 +419,12 @@ class Watch:
     HOME_M = 250.0              # so near, it is told to land
     AWAY = 2.0                  # and until it is so many times as far
     WIDEST_M = 500.0            # and wider than this is no circle
-    SOON_S = 120.0
+    SOON_S, NOT_SOON_S = 120.0, 150.0
+    # As the gauge on the map has counted from the start: half of the way
+    # home once more is to be left, and a change is shown when it has stood.
+    MARGIN = 0.5
+    WORSE_S, BETTER_S = 1.0, 5.0
+    HARDLY = 2.0                # %, to be enough again after it was not
     LEVEL_S, LEVEL_LEAST_S = 30.0, 20.0     # of level flight, for its current
     LEVEL_MPS, LEVEL_LAG_S = 1.0, 3.0
     FULL_V = 4.10               # in each cell, at rest
@@ -432,9 +442,9 @@ class Watch:
     MORE = 5.0 / KMH            # than forecast, to be worth a word
     MUCH_MORE = 15.0 / KMH      # and to be worth a warning
 
-    RESERVE, CELLS, AMPS, AMPS_TYPED, SAY = (
+    RESERVE, CELLS, AMPS, AMPS_TYPED, AMPS_OF, SAY = (
         "battery_reserve", "battery_cells", "battery_amps",
-        "battery_amps_typed", "say_warnings")
+        "battery_amps_typed", "battery_amps_of", "say_warnings")
 
     def __init__(self, load=None, save=None):
         self._save = save or (lambda _name, _value: None)
@@ -449,6 +459,8 @@ class Watch:
         self.cells = int(number(self.CELLS, 1, 14, 0))      # 0: a guess
         self.amps = float(number(self.AMPS, 0.1, 500, 0.0))
         self.amps_typed = kept.get(self.AMPS_TYPED) is True
+        # mAh, the battery that current was seen with. 0: not known
+        self.amps_of = float(number(self.AMPS_OF, 0, 1e6, 0.0))
         self.say = kept.get(self.SAY) is True
         self.forecast = None
         self.wanted = False         # one of the windows is open
@@ -457,12 +469,17 @@ class Watch:
         self._at = None             # where the plane was last
         self._used = None           # mAh, as last heard
         self._used_then = 0.0       # as `fill` was typed. None: as soon as
-        self.clear()                # the plane tells
+        self._flat = [0.0, 0.0]     # the plane tells. (s, A s) of all level
+        self._flight = None         # flight since takeoff
+        self.facts = None
+        self.clear()
 
     def clear(self):
         """The link is closed: of the plane nothing is known any more. What
         the pilot has typed of the battery stands, though: connected again
         in the air, it would be counted as full without a word."""
+        self.keep_level()
+        self._flat = [0.0, 0.0]
         self.facts, self._looked = None, 0.0
         self.settings = {}
         self._power_at = self._wind_at = self._flew_at = None
@@ -485,6 +502,9 @@ class Watch:
         self._turn = False          # "turn back" stands
         self._home = False          # and "land", not "turn back"
         self._round = False         # it circles
+        self._shown = None          # (how it stands, word), and what is to
+        self._next = None           # follow it: (how, since when)
+        self._reach = None          # what the gauge on the map shows
         self._asked = 0
         self._ask_next = 0.0
         self._stands = {}           # warning: since when it is true
@@ -588,6 +608,10 @@ class Watch:
             self._said.clear()
             if self.ground(now)[1] == "Full":
                 self._was_full = True
+        if self.heard(now):         # else the map keeps what it shows
+            self._reach = self._for_map(now)
+        elif facts["used"] is None:
+            self._reach = None      # but not of a link that was lost
 
     def _just_flew(self, now):
         return (self._flew_at is not None
@@ -623,6 +647,7 @@ class Watch:
             self._heights.clear()
             self._draws.clear()
             self._level.clear()
+            self._flat = [0.0, 0.0]
             self._drew_at = None
             return
         height, lag = self.facts["height"], self.LEVEL_LAG_S
@@ -639,6 +664,8 @@ class Watch:
             when, amps = self._draws.popleft()
             if level and self._drew_at is not None:
                 self._level.append((min(3.0, when - self._drew_at), amps))
+                self._flat[0] += self._level[-1][0]
+                self._flat[1] += self._level[-1][0] * amps
             self._drew_at = when
         while (sum(s for s, _ in self._level)
                - (self._level[0][0] if self._level else 0.0) > self.LEVEL_S):
@@ -649,16 +676,44 @@ class Watch:
         seconds = sum(s for s, _ in self._level)
         if seconds >= self.LEVEL_LEAST_S:
             return sum(s * a for s, a in self._level) / seconds, "level"
-        if self.amps >= 0.5:        # not long enough in the air for that yet
+        # Not long enough in the air for that yet: as before, if that was
+        # not with another battery, so most likely another aircraft.
+        full = self.facts["capacity"]
+        if self.amps >= 0.5 and (not self.amps_of or not full
+                                 or abs(self.amps_of - full) < 1.0):
             return self.amps, "typed" if self.amps_typed else "last"
         return self.facts["amps"], "now"
 
     def _landed(self, now):
+        if self.keep_level() or self.amps >= 0.5:
+            return
         if self._flight is None or self._used is None:
             return
         seconds, used = now - self._flight[0], self._used - self._flight[1]
         if seconds >= self.LEAST_FLIGHT_S and used > 0.0:
             self.set_amps(round(used * 3.6 / seconds, 1), typed=False)
+
+    def keep_level(self):
+        """The current of all level flight since takeoff, for the climb of
+        the next one. Whether there was enough of it."""
+        seconds, drawn = self._flat
+        if (self._flight is None or seconds < self.LEVEL_LEAST_S
+                or self._looked - self._flight[0] < self.LEAST_FLIGHT_S
+                or drawn < 0.5 * seconds):
+            return False
+        self.set_amps(round(drawn / seconds, 1), typed=False)
+        return True
+
+    def _leaning(self):
+        """"climbing" or "descending", over the last seconds; or ""."""
+        if len(self._heights) < 2:
+            return ""
+        (then, was), (now, is_) = self._heights[0], self._heights[-1]
+        if now - then < self.LEVEL_LAG_S:
+            return ""
+        rate = (is_ - was) / (now - then)
+        return ("climbing" if rate >= self.LEVEL_MPS else
+                "descending" if rate <= -self.LEVEL_MPS else "")
 
     def heard(self, now):
         """Whether what is known is of now."""
@@ -690,7 +745,7 @@ class Watch:
     # ---- what the pilot types ----
 
     def set_reserve(self, percent):
-        self.reserve = int(percent)
+        self.reserve, self._shown = int(percent), None      # counts at once
         self._save(self.RESERVE, self.reserve)
 
     def set_cells(self, cells):
@@ -700,12 +755,15 @@ class Watch:
 
     def set_amps(self, amps, typed=True):
         self.amps, self.amps_typed = float(amps), typed
+        self._shown = None
+        self.amps_of = float((self.facts or {}).get("capacity") or 0.0)
         self._save(self.AMPS, self.amps)
         self._save(self.AMPS_TYPED, typed)
+        self._save(self.AMPS_OF, self.amps_of)
 
     def set_fill(self, percent):
         """How full it is now, not how full it was once."""
-        self.fill, self.typed = int(percent), True
+        self.fill, self.typed, self._shown = int(percent), True, None
         ago = (self.facts or {}).get("heard_ago")
         # Not heard, its battery is out: typed for the next one.
         self._used_then = (None if self._power_at is None or ago is None
@@ -717,6 +775,7 @@ class Watch:
 
     def put_fill(self, fill, typed, used_then):
         self.fill, self.typed, self._used_then = fill, typed, used_then
+        self._shown = None
 
     def set_say(self, on):
         self.say = bool(on)
@@ -838,31 +897,81 @@ class Watch:
                             facts["wind"], facts["home_bearing"])
         return home is None or home < 1.0
 
-    def called(self, now):
+    def called(self, now, fresh=True):
         """"low" or "critical" while the aircraft calls its own battery so,
         whatever is counted here; or ""."""
         if (self._called is None or not self.heard(now)
-                or now - self._called[0] > self.OLD_S):
+                or fresh and now - self._called[0] > self.OLD_S):
             return ""
         return self.CALLED.get(self._called[1], "")
 
-    def battery(self, now):
+    def battery(self, now, fresh=True, held=True):
         """How the battery stands, as a SimpleNamespace. `why` says what is
-        missing where nothing can be said."""
-        r = self._counted(now)
-        r.called, r.soon = self.called(now), r.word.endswith(" soon")
+        missing where nothing can be said. Not `fresh`: with the last that
+        was heard of the battery, however old that is. Not `held`: how it is
+        this moment, see _settle."""
+        r = self._counted(now, fresh)
+        if held and r.state != NONE and self._shown is not None:
+            r.state, r.word = self._shown
+        r.called = self.called(now, fresh)
+        r.soon = r.word.endswith(" soon")
         if r.called and r.flying and (r.state <= GOOD or r.soon):
             r.state, r.word = CARE, "Battery " + r.called
         return r
 
-    def _counted(self, now):
+    def _settle(self, r, now):
+        """What is shown of it, here and on the map: a word that blinks is
+        one you learn to ignore. Bad news comes at once, good news waits to
+        be sure of itself."""
+        if (r.state == NONE or self._shown is None
+                or r.state == self._shown[0]):
+            self._shown = None if r.state == NONE else (r.state, r.word)
+            self._next = None
+            return
+        if self._next is None or self._next[0] != r.state:
+            self._next = (r.state, now)
+        if now - self._next[1] >= (self.WORSE_S if r.state > self._shown[0]
+                                   else self.BETTER_S):
+            self._shown, self._next = (r.state, r.word), None
+
+    def _for_map(self, now):
+        """The gauge "Home Reach", counted with the same figures. It goes on
+        with the last that was heard of the battery, as it always has."""
+        seen, facts = self._counted(now, False), self.facts
+        self._settle(seen, now)
+        r = self.battery(now, False)
+        if r.left is None:
+            return None             # it says itself that it does not know
+        # Where it was typed how full it was, or the plane has started anew
+        # in the air, the plane's own figure is another one.
+        own = 100.0 - 100.0 * facts["used"] / facts["capacity"]
+        left = "%.0f" % r.left if abs(own - r.left) > 2.0 else None
+        if not r.flying:
+            return HomeReach(None, "", None, r.have, left)
+        if facts["near"]:
+            return HomeReach("home", "--", None, r.have, left)
+        if seen.state == NONE:
+            return HomeReach("off", "--", None, r.have, left)
+        state, text = {GOOD: ("yes", "OK"), CARE: ("marginal", "RETURN HOME"),
+                       BAD: ("no", "NO")}[r.state]
+        if r.near and r.state != GOOD:
+            text = "LAND"           # it is there
+        return HomeReach(state, text, r.needs, r.have, left)
+
+    def home_reach(self, now):
+        """That, or None while it is not counted here once a second."""
+        return (self._reach if self.facts is not None
+                and now - self._looked < 5.0 else None)
+
+    def _counted(self, now, fresh=True):
         """The same, as it is counted here."""
         facts = self.facts
         r = SimpleNamespace(
             state=NONE, word="Not known", why="", flying=False, left=None,
             within=None, circling=None, away=None, need=None, there=None,
             home_s=None, going=0.0, speed=None, near=False,
-            reserve=self.reserve)
+            reserve=self.reserve, needs=None, have=None, long=False,
+            rough="")
         if facts is None:
             r.why = "No plane is connected."
             return r
@@ -880,7 +989,7 @@ class Watch:
             r.why = ("How much the battery holds is not known: BATT_CAPACITY "
                      "is 0 in the plane, or was not heard yet.")
             return r
-        if now - self._power_at > self.OLD_S:
+        if fresh and now - self._power_at > self.OLD_S:
             r.why = ("Nothing was heard of the battery for %d s."
                      % (now - self._power_at))
             return r
@@ -888,15 +997,19 @@ class Watch:
         left = full * self.fill / 100.0 - max(
             0.0, facts["used"] - (self._used_then or 0.0))
         r.left = max(0.0, 100.0 * left / full)
-        reserve = max(full * self.reserve / 100.0, facts["low_mah"] or 0.0)
+        low = facts["low_mah"] or 0.0
+        reserve = max(full * self.reserve / 100.0, low)
         r.reserve = 100.0 * reserve / full
+        r.have = left - low         # mAh, as on the map
         if not r.flying:
             return r
-        amps = facts["amps"]
-        if not amps or amps < 0.5:
+        flow, of = self.flow()
+        if (not flow or flow < 0.5) and (facts["near"]
+                                         or not facts["too_windy"]):
             r.why = "The plane uses next to no current now."
             return r
-        flow = self.flow()[0]
+        if of == "now":
+            r.rough = self._leaning() or "short"
         r.going = self._going()
         r.near = self._at_home()
         if facts["near"] or r.near and not facts["too_windy"] and (
@@ -913,33 +1026,46 @@ class Watch:
                      "How fast it would get home is not known yet.")
             return r
         else:
-            need = facts["need"]
-            r.home_s = need * 3.6 / amps
             r.speed = facts["home_speed"]
+            r.home_s = facts["dist"] / r.speed
             need = r.home_s * flow / 3.6
+        r.needs = need
         r.need = 100.0 * need / full
         r.there = 100.0 * (left - need) / full
-        r.circling = (left - reserve - need) * 3.6 / flow
         home = r.speed or facts["airspeed"] or 1.0
+        r.long = low + self.MARGIN * need > reserve
+
+        def spare(out):
+            """Seconds until it has to turn back, flying away at `out` m/s:
+            what is left goes down, and what the way home needs goes up."""
+            more = 1.0 + self.MARGIN
+            return min((left - reserve - need) / (1.0 + out / home),
+                       (left - low - more * need) / (1.0 + more * out / home)
+                       ) * 3.6 / flow
+        r.circling = spare(0.0)
         if (facts["home_bearing"] is not None and facts["airspeed"]
                 and not r.near):
             out = ground_speed(facts["airspeed"], facts["wind_from"],
                                facts["wind"],
                                (facts["home_bearing"] + 180.0) % 360.0)
             if out is not None and out > 0.0:
-                r.away = r.circling / (1.0 + out / home)
-        r.within = r.circling
-        if r.going > 0.0:
-            r.within = r.circling / (1.0 + r.going / home)
+                r.away = spare(out)
+        r.within = spare(max(0.0, r.going))
         # On the line it does not go back and forth.
         self._turn = r.within <= (30.0 if self._turn else 0.0)
-        if r.there <= 0.0:
+        was = GOOD if self._shown is None else self._shown[0]
+        if r.have - need <= (full * self.HARDLY / 100.0 if was == BAD
+                             else 0.0):
             r.state, r.word = BAD, "Land" if r.near else "Not enough"
         elif self._turn:
             r.state = CARE
             r.word = ("Land" if r.near else "Turn back" if r.going >= 0.0
-                      else "Under reserve")
-        elif r.within < self.SOON_S and r.going >= 0.0:
+                      else "Little to spare" if r.long
+                      and r.there >= r.reserve else "Under reserve")
+        # With the current of a climb the time is told far too short: no
+        # early notice from that. "Turn back" itself does not wait.
+        elif r.going >= 0.0 and r.rough != "climbing" and r.within < (
+                self.SOON_S if was <= GOOD else self.NOT_SOON_S):
             r.state = CARE
             r.word = "Land soon" if r.near else "Turn back soon"
         else:
@@ -1144,8 +1270,8 @@ class Watch:
                 m.open = True
             else:
                 m.seconds += stay
-        if r.flying and (not facts["amps"] or facts["amps"] < 0.5):
-            m.why = r.why
+        if r.flying and (not m.amps or m.amps < 0.5):
+            m.why = "The plane uses next to no current now."
             return m
         if r.flying and of == "now":
             m.why = "Counted once it has flown level for half a minute."
@@ -1256,12 +1382,19 @@ class Watch:
             return state, word, "Battery %.0f %%%s %s" % (
                 r.left, "." if line[0].isupper() else ",", line)
         said = {
-            "Turn back": "Turn back now, or you use your reserve.",
+            "Turn back": "Turn back now, there is little to spare for the "
+            "way home." if r.long else
+            "Turn back now, or you use your reserve.",
+            "Little to spare": "On its way home, with little to spare.",
             "Land": "Land now, you are using your reserve." if r.there is None
             or r.there > 0.0 else "Land now, it is counted as empty.",
             "Under reserve": "You will land under your reserve of %.0f %%."
             % r.reserve,
-            "Not enough": "It is not enough to get home."}.get(r.word)
+            "Not enough": "It is not enough to get home."
+            if r.there is None or r.there <= 0.0 else
+            "It is hardly enough to get home." if not self.facts["low_mah"]
+            else "It reaches the plane's own limit of %.0f mAh before it is "
+            "home." % self.facts["low_mah"]}.get(r.word)
         if said is None and r.within is None:
             said = r.why
         elif said is None:
@@ -1304,9 +1437,16 @@ class Watch:
         if not self.heard(now) or not self.facts["flying"]:
             return []
         found = []
-        r = self.battery(now)
+        r = self.battery(now, held=False)       # it waits by itself
         if r.word == "Land":
             found.append(("land", "Battery. Land now."))
+        elif (r.state == BAD and self.facts["low_mah"] and r.there
+              and r.there > 0.0):
+            # Not empty, but under the plane's own limit.
+            found.append(("turn", "Battery. Turn back now.")
+                         if r.going >= 0.0 else
+                         ("home", "Battery. The plane will reach its own "
+                          "limit before it is home."))
         elif r.state == BAD:
             found.append(("home", "The wind is too strong to get home."
                           if r.word == "Too windy"
@@ -1404,11 +1544,13 @@ class Watch:
                     "with %.0f %%. MavGCS says: %s" % (
                         self.facts["dist"] / 1000.0, r.home_s / 60.0, r.need,
                         r.there, r.word))
+                keep = ("half of the way home once more" if r.long
+                        else "the reserve")
                 lines.append(
-                    "it lands under the reserve even if it turns back now"
+                    "even if it turns back now it does not keep " + keep
                     if r.within <= 0.0 else
-                    "to keep the reserve it must turn back within %s%s" % (
-                        in_words(r.within),
+                    "to keep %s it must turn back within %s%s" % (
+                        keep, in_words(r.within),
                         "" if r.away is None else "; flying straight away "
                         "from home, within " + in_words(r.away)))
                 lines.append("it is %s now" % (
@@ -1418,6 +1560,9 @@ class Watch:
                 lines.append("counted with %.1f A: %s" % (
                     self.flow()[0], self.FLOWS[self.flow()[1]].replace(
                         "you", "the pilot")))
+                if r.rough:
+                    lines.append("only a rough figure: it has not flown "
+                                 "level for 20 seconds yet")
             lines.append("not counted: a climb, circling before the landing, "
                          "a change of the wind")
             state, word, text = self.own_warning()
