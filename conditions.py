@@ -85,6 +85,11 @@ def circling(turns, radius, v, wind_from, wind):
         1.0 / m for m in made) / len(made)
 
 
+def lower_first(text):
+    """For the middle of a sentence. A name in capitals stays: GPS."""
+    return text if text[1:2].isupper() else text[:1].lower() + text[1:]
+
+
 def in_words(seconds):
     """How long there is, rounded down: it must not promise more."""
     if seconds >= 120.0:
@@ -311,6 +316,25 @@ class Forecast:
     def gets_worse(self, height, cruise, now, takeoff=None):
         moments = self._moments(height, cruise, now, takeoff)
         return self._then(moments, moments[0][1]) if moments else ""
+
+    def change(self, height, cruise, now, takeoff=None):
+        """(when, how it stands then, why, what the wind at that height
+        grows to by the next full hour, the strongest gust until an hour
+        later) of the end of good weather, at the time that `advice` names;
+        or None. In m/s."""
+        moments = self._moments(height, cruise, now, takeoff)
+        i = next((i for i, m in enumerate(moments)
+                  if m[1] not in (GOOD, NONE)), None)
+        if not i:
+            return None
+        when, state, why = moments[i]
+        wind = next((self._wind_in(h, height, takeoff)[0]
+                     for h in self.hours if h.at >= when), None)
+        gusts = [h.gust for h in self.hours if h.gust is not None
+                 and when - 3600.0 < h.at < when + 3600.0]
+        if why == "wind" and i > 1:
+            when = moments[i - 1][0]
+        return when, state, why, wind, max(gusts, default=None)
 
     def advice(self, height, cruise, now, takeoff=None):
         """(how it stands, in a word or two, the main sentence, the rest)."""
@@ -1049,6 +1073,17 @@ class Watch:
             m.why = "Where home is, is not known yet."
             return None
         return route + [home]
+
+    def way(self):
+        """(metres, how it ends) of the mission and the way home, whatever
+        is known of the battery; or None."""
+        if self.facts is None or not self.facts["points"]:
+            return None
+        m = SimpleNamespace(kind=self.facts["kind"], word="", why="",
+                            end="RTL", stays=[])
+        route = self._route(m)
+        return None if route is None else (
+            along(route, 1.0, None, None)[0], m.end)
 
     def mission(self, now):
         """The mission to its end, and home: a SimpleNamespace."""

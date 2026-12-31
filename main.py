@@ -5077,6 +5077,10 @@ class MainWindow(QMainWindow):
         # For the helper's figures: what the aircraft has at a waypoint that
         # was made another kind on the map since. By its id.
         self._sent_cmds, self._aboard_cmds = {}, {}
+        self._sent_alts, self._aboard_alts = {}, {}     # and its heights
+        # How high the mission is above the ground, and of which request to
+        # the worker that is the answer: (asked, of points, of legs).
+        self._clearance_asked, self._clearances = None, (None, {}, {})
         # SYS_STATUS's own remaining-percent figure, shown beneath the
         # verdict. Not an input to it: the estimate works in mAh, which
         # is the honest unit, while this is the autopilot's own reading.
@@ -5781,6 +5785,7 @@ class MainWindow(QMainWindow):
             if points:
                 ends.append(points[-1][0])
         self.wp_terrain_worker.check(self._home_alt_amsl, points, ends)
+        self._clearance_asked = (self._home_alt_amsl, points, ends)
 
     def _mission_routes(self):
         """The waypoints as routes, each in flight order and each point
@@ -5861,6 +5866,8 @@ class MainWindow(QMainWindow):
         """
         self.map_view.set_waypoint_clearances(clearances)
         self.map_view.set_leg_clearances(legs)
+        self._clearances = (self._clearance_asked, dict(clearances),
+                            {(a, b): margin for a, b, margin in legs})
 
         bad = [wp_id for wp_id, margin in clearances if margin <= 0.0]
         bad_legs = [(a, b) for a, b, margin in legs if margin <= 0.0]
@@ -6916,8 +6923,8 @@ class MainWindow(QMainWindow):
     def _on_helper_speed(self, _airspeed, groundspeed, *_reading):
         self._tell_helper("on_reading", "speed", groundspeed)
 
-    def _on_helper_text(self, text, _severity):
-        self._tell_helper("on_text", text)
+    def _on_helper_text(self, text, severity):
+        self._tell_helper("on_text", text, severity)
 
     def _on_helper_power(self, amps, consumed_mah):
         self._tell_helper("on_power", amps, consumed_mah)
@@ -6972,6 +6979,61 @@ class MainWindow(QMainWindow):
             "lat": lat, "lon": lon,
             "amsl": self._last_amsl_alt if fresh else None,
             "last": (self._last_lat, self._last_lon),
+            "check": self._helper_check,
+        }
+
+    def _helper_check(self):
+        """What "Ready to fly?" in the AI Helper needs from here. Only read:
+        nothing is sent for it, and nothing here is changed."""
+        link, sent = self.link, self._sent_mission
+        moved = changed = 0
+        for wp in sent:
+            place, key = (wp["lat"], wp["lon"]), wp["id"]
+            cmd = wp.get("cmd", "WAYPOINT")
+            elsewhere = wp.get("aboard_at", place) != place
+            moved += elsewhere
+            changed += (elsewhere
+                        or self._aboard_cmds.get(key, cmd) != cmd
+                        or self._aboard_alts.get(key, wp["alt"]) != wp["alt"])
+        ids = {wp["id"] for wp in sent}
+        state = link.read_fence_state() if link else None
+        if self._pending_fence or self._fence_again:
+            state = "waiting"
+        outside, legs = (([], []) if state == "off"
+                         else self._last_fence_warning)
+        # A landing is meant to go down to the ground.
+        air = [wp["id"] for wp in sent
+               if wp.get("cmd") not in ("LAND", "VTOL_LAND")]
+        ways = [(a["id"], b["id"]) for a, b in zip(sent, sent[1:])
+                if a["id"] in air and b["id"] in air]
+        asked, points, along = self._clearances
+        if asked != self._clearance_asked:
+            points, along = {}, {}      # of before the last change
+        margins = [points[i] for i in air if i in points] + [
+            along[way] for way in ways if way in along]
+        fix = self._last_fix
+        placed = (self._placed and fix is not None
+                  and abs(time.time() - fix["at"]) < 5.0)
+        zones = None if self._read_fence is None else [
+            z for z in self._read_fence if z[0] != "return"]
+        return {
+            "armed": self._armed,
+            # Its height goes with the link, the place stays for the KMZ.
+            "home": None if self._home_alt_amsl is None else self._home_pos,
+            "drawn": len(self._waypoint_queue), "sent": len(sent),
+            "unconfirmed": self._mission_unconfirmed,
+            "other_link": self._mission_link is None
+            or self._mission_link() is not link,
+            "moved": moved, "changed": changed,
+            "outside": len(ids.intersection(outside)),
+            "legs_outside": sum(ids.issuperset(way) for way in legs),
+            "lowest": min(margins) if margins else None,
+            "ground_known": len(margins) == len(air) + len(ways),
+            "fence": state, "fence_known": bool(self._fence_points),
+            "shapes": None if zones is None else len(zones),
+            "in_fence": point_in_fence(fix["lat"], fix["lon"],
+                                       self._fence_points)
+            if placed and self._fence_points else None,
         }
 
     def _in_the_air(self, height, speed):
@@ -8174,6 +8236,8 @@ class MainWindow(QMainWindow):
         """
         for wp in self._waypoint_queue + self._sent_mission:
             if wp["id"] == int(wp_id):
+                if wp in self._sent_mission:
+                    self._aboard_alts.setdefault(wp["id"], wp["alt"])
                 wp["alt"] = float(alt)
                 which = "queued" if wp in self._waypoint_queue else "sent"
                 self.on_command_feedback(
@@ -8382,6 +8446,7 @@ class MainWindow(QMainWindow):
         self._start_undo = self._start_before = None
         self._mission_unconfirmed = False
         self._aboard_cmds = dict(self._sent_cmds)
+        self._aboard_alts = dict(self._sent_alts)
         for wp in self._sent_mission:
             # One dragged on since it was sent is not where the map has it.
             sent_to = wp.pop("sent_to", None)
@@ -8489,6 +8554,7 @@ class MainWindow(QMainWindow):
         """Where each waypoint was as the mission left for the aircraft."""
         self._sent_cmds = {wp["id"]: wp.get("cmd", "WAYPOINT")
                            for wp in self._sent_mission}
+        self._sent_alts = {wp["id"]: wp["alt"] for wp in self._sent_mission}
         for wp in self._sent_mission:
             wp["sent_to"] = (wp["lat"], wp["lon"])
 

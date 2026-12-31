@@ -28,11 +28,13 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QVBoxLayout)
 
-from claude_online import FlightLog
+from claude_online import _SENSORS, FlightLog
 from claude_windows import (SCROLL, ClaudePanel, Page, free_height,
                             panel)
 from conditions import Watch
 from conditions_windows import Conditions
+from ready import prearm
+from ready_windows import ReadyPanel
 
 WAIT, OK, WARN, BAD = "wait", "ok", "warn", "bad"
 
@@ -1006,6 +1008,7 @@ class Helper:
         self.watch = Watch(load, save)  # weather and battery
         self.contacts = None
         self.qnh = None                 # hPa
+        self.reasons = []               # why it cannot be armed: (when, text)
         self.fault = ""
 
     def hear(self, text):
@@ -1017,9 +1020,21 @@ class Helper:
         self.flight.on_vehicle(mode, armed, now)
         self.watch.on_beat(now)
 
-    def on_text(self, text):
-        """A line of the message log."""
-        self.flight.on_text(text, time.monotonic())
+    ROUND_S = 4.0
+
+    def on_text(self, text, severity=0):
+        """A line of the message log. While it cannot be armed the aircraft
+        says why every 30 s, all of its reasons in one go: those of the last
+        go are kept. With DEBUG (7) it says one of a check it does not mind
+        (AP_Arming::check_failed)."""
+        now = time.monotonic()
+        self.flight.on_text(text, now)
+        found = re.match(r"\s*(?:PreArm|Arm): *(.+?)[\s.]*$", text)
+        if found and severity < 7:
+            if self.reasons and now - self.reasons[-1][0] > self.ROUND_S:
+                self.reasons = []
+            if found.group(1) not in [said for _, said in self.reasons]:
+                self.reasons.append((now, found.group(1)))
 
     def on_reading(self, name, value):
         self.flight.on_reading(name, float(value), time.monotonic())
@@ -1066,6 +1081,7 @@ class Helper:
 
     def on_sensors(self, present, enabled, health):
         self.on_reading("faulty", present & enabled & ~health)
+        self.on_reading("ready", prearm(present, enabled, health))
 
     def on_setting(self, name, value):
         self.watch.on_setting(name, value)
@@ -1122,6 +1138,7 @@ class Helper:
         self.quality.clear()
         self.screen.reset()
         self.qnh = None
+        self.reasons = []
 
 
 class HelperWindow(QDialog):
@@ -1139,8 +1156,8 @@ class HelperWindow(QDialog):
                  number_box=None):
         """`look` gives what only the main window knows, as a dict:
         connected, heard_ago, rates, adsb (off, silent, elsewhere or on),
-        lat, lon, amsl - the last three None while they are not fresh - and
-        last, where it was heard last.
+        lat, lon, amsl - the last three None while they are not fresh -
+        last, where it was heard last, and check, for "Ready to fly?".
         `claude` is on or off (claude_online.Claude), or not there at all.
         `voice` (conditions_windows.Voice) brings the panel for weather and
         battery, and `number_box` is what its numbers are typed into."""
@@ -1171,6 +1188,10 @@ class HelperWindow(QDialog):
         page = Page(self)
         outer = page.outer
 
+        self.ready = None
+        if voice is not None:
+            self.ready = ReadyPanel(self, outer, helper, look, _SENSORS,
+                                    self._nearby)
         link = panel(outer, "Link to the plane")
         self.word = QLabel()
         link.itemAt(0).layout().addWidget(self.word)
@@ -1232,7 +1253,7 @@ class HelperWindow(QDialog):
         if voice is not None:
             self.conditions = Conditions(self, outer, helper.watch, look,
                                          voice, number_box)
-            self.resize(440, min(690, free_height(self)))
+            self.resize(440, min(750, free_height(self)))
         self.claude = None
         if claude is not None:
             self.claude = ClaudePanel(self, outer, claude, helper, look)
@@ -1310,7 +1331,7 @@ class HelperWindow(QDialog):
         self._draw_advice(known, now)
         self._draw_orders()
         self._draw_air(known)
-        for part in (self.claude, self.conditions):
+        for part in (self.claude, self.conditions, self.ready):
             try:
                 if part is not None:
                     part.refresh(now)
@@ -1424,6 +1445,11 @@ class HelperWindow(QDialog):
                     self._coloured(o.said, o.state))
                 for o in list(log.orders)[:self.SHOWN]) + "</table>")
 
+    def _nearby(self, known):
+        return nearby(self._helper.contacts, known["lat"], known["lon"],
+                      pressure_height(known["amsl"], self._helper.qnh),
+                      self.NEAR_KM)
+
     def _draw_air(self, known):
         adsb = known["adsb"]
         if adsb == "off":
@@ -1436,9 +1462,7 @@ class HelperWindow(QDialog):
             said = ("The map shows another area. Move it to the plane to see "
                     "the aircraft near it.")
         else:
-            rows = nearby(self._helper.contacts, known["lat"], known["lon"],
-                          pressure_height(known["amsl"], self._helper.qnh),
-                          self.NEAR_KM)
+            rows = self._nearby(known)
             if rows:
                 self.air.setText("<br>".join(
                     "%s &nbsp; %.1f km %s &nbsp; %s" % (

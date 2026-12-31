@@ -750,7 +750,7 @@ class Conditions:
         window = self._windows.get(kind)
         if window is None:
             window = (BatteryWindow(self, self._number_box)
-                      if kind is BatteryWindow else WeatherWindow(self))
+                      if kind is BatteryWindow else kind(self))
             self._windows[kind] = window
         window.draw(time.monotonic())
         appear(window, self.window)

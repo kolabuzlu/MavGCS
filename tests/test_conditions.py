@@ -1513,14 +1513,17 @@ class Pocket:
 kept = {"claude_on": True, "battery_cells": 4}
 helper = ai_helper.Helper(lambda: kept, kept.__setitem__)
 known = {"connected": True, "heard_ago": 0.1, "rates": (4.0, 2.0, False),
-         "adsb": "on", "lat": None, "lon": None, "amsl": None, "last": None}
+         "adsb": "on", "lat": None, "lon": None, "amsl": None, "last": None,
+         "check": lambda: {      # for "Ready to fly?": see test_ready.py
+             "armed": False, "home": None, "drawn": 0, "sent": 0,
+             "fence": "off"}}
 mouth = Mouth()
 claude = online.Claude(lambda: kept, kept.__setitem__, Pocket())
 window = ai_helper.HelperWindow(helper, lambda: known, None, claude, mouth,
                                 app_main.NumberBox)
 panel = window.conditions
 note("the AI Helper is as high as it was drawn",
-     (window.width(), window.height()) == (440, 690), window.size())
+     (window.width(), window.height()) == (440, 750), window.size())
 note("not open yet: nothing is to be asked of the plane",
      not helper.watch.wanted)
 window.show()
