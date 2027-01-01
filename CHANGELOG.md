@@ -1,5 +1,8 @@
 # MavGCS Changelog
 
+## V3.0.0 - AI Helper added.
+Bug fixes and improvements.
+
 ## V2.8.0 - Waypoint dragging added.
 Bug fixes and improvements.
 
