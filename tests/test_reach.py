@@ -26,6 +26,12 @@ os.environ.setdefault("MAVLINK20", "1")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.pop("MAVGCS_WATCH_STATE", None)
 
+if time.monotonic() < 1000.0:
+    # Apple's Python 3.9 counts from the start of the program, and part 4
+    # goes back 150 s from now: that was before its clock began.
+    _since_start = time.monotonic
+    time.monotonic = lambda: 1000.0 + _since_start()
+
 import urllib.request
 
 
