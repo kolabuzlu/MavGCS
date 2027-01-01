@@ -313,7 +313,11 @@ class Page(QScrollArea):
         if self._hold:
             self._window.setMinimumHeight(min(
                 self._need(self._window.width()), free_height(self._window)))
-        view = self.viewport().size()
+        # Beside the bar there is less room, and a text can need a line more:
+        # whether there is to be one goes by the room without it.
+        view = self.maximumViewportSize()
+        if self._need(view.width()) > view.height():
+            view = self.viewport().size()
         self.widget().resize(view.width(), max(view.height(),
                                                self._need(view.width())))
 

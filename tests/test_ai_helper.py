@@ -1612,6 +1612,23 @@ note("on any other there is nothing to scroll, and it is as high as drawn",
      and not page.verticalScrollBar().isVisible()
      and page.widget().size() == low.size()
      and ends(low, "Flight report") == (True, True))
+# Beside a scroll bar there is less room, and some text needs a line more
+# there. The bar then held itself, and the buttons were cut off (the Mac,
+# 2027-01-01). So with a text of every length, as other letters make it.
+needed, cut = 0, []
+for length in range(0, 80, 2):
+    Nothing.where = lambda _self, more=length: "Nowhere. " + "x" * more
+    low.claude._set_up = None
+    low.claude.open_set_up()
+    spin(0.02)
+    setting = low.claude._set_up
+    inside, bar = setting.page, setting.page.verticalScrollBar()
+    needed += inside._need(440 - bar.sizeHint().width()) > inside._need(440)
+    if bar.maximum() > 0 or inside.widget().size() != setting.size():
+        cut.append((length, setting.height(), bar.maximum()))
+    setting.close()
+note("nor in Set up, where a bar would need more room than there is",
+     needed > 0 and not cut, (needed, cut))
 low.resize(440, 100)
 spin(0.1)
 note("and is not made lower than what is in it",
