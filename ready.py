@@ -370,6 +370,9 @@ class Check:
         quality = self.helper.quality
         word = quality.word(True, self.known["heard_ago"], self._now)[0]
         lost = quality.lost(self._now)
+        if quality.old_s:
+            return Row("Link", CARE, "Old data", "What is shown is %.0f s "
+                       "old." % quality.old_s)
         if lost is None:
             return Row("Link", NONE, "Measuring...", "It takes a few "
                        "seconds.", WAITS)

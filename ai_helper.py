@@ -704,8 +704,10 @@ class LinkQuality:
         self._late_until = 0.0
         self.links = []
         self.weak = False
+        self.old_s = 0.0            # how old what is shown is, if too old
 
     def add(self, stats, now):
+        self.old_s = float(stats.get("old_s") or 0.0)
         arrived = max(0.0, float(stats.get("rx_mps", 0.0)))
         loss = min(99.9, max(0.0, float(stats.get("loss_pct", 0.0))))
         lost = arrived * loss / (100.0 - loss)
@@ -1380,6 +1382,8 @@ class HelperWindow(QDialog):
         quality = self._helper.quality
         heard = known["heard_ago"] if known["connected"] else None
         word, colour = quality.word(known["connected"], heard, now)
+        if quality.old_s and heard is not None and heard < quality.SILENT_S:
+            word, colour = "Old data", WARN
         self.word.setText(word)
         self.word.setStyleSheet("font-weight: bold; color: %s;"
                                 % self.COLOURS[colour])

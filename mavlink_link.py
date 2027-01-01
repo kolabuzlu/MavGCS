@@ -1036,6 +1036,18 @@ class MavlinkLink(QThread):
         self._data_next = None
         self._data_fine_at = 0.0
         self._data_asked_at = float("-inf")
+        # The aircraft's own clock in its last attitude. Of each attitude
+        # since the last look: when it came, less that clock; the least that
+        # has been; by how much the last ones were later; since when that is
+        # too much, whether it has been said, and what was asked about it.
+        # See _note_late.
+        self._attitude_ms = None
+        self._offsets = []
+        self._soonest = None
+        self._behind = 0.0
+        self._late_since = None
+        self._late = False
+        self._time_asks = []
         # Kept so a failed upload can be tried again without making
         # the pilot draw the whole thing a second time.
         self._fence_retry_left = 0
@@ -1540,6 +1552,9 @@ class MavlinkLink(QThread):
                 self._note_boot_clock(msg)
                 self.attitude_update.emit(msg.roll, msg.pitch, msg.yaw)
                 self.turn_rate_update.emit(math.degrees(self._heading_rate(msg)))
+
+            elif mtype == "TIMESYNC":
+                self._note_time_answer(msg)
 
             elif mtype == "GLOBAL_POSITION_INT":
                 self._note_boot_clock(msg)
@@ -3227,10 +3242,17 @@ class MavlinkLink(QThread):
         if (msg.get_srcSystem() != self.master.target_system
                 or msg.get_srcComponent() != self.master.target_component):
             return
+        if (msg.get_type() == "ATTITUDE"
+                and msg.time_boot_ms != self._attitude_ms):
+            # A clock that stands still says nothing.
+            self._attitude_ms = msg.time_boot_ms
+            self._offsets.append(self._heard_mono - msg.time_boot_ms / 1000.0)
         before, self._boot_ms = self._boot_ms, msg.time_boot_ms
         if before is None or msg.time_boot_ms + self.BOOT_CLOCK_BACK_MS >= before:
             return
         self.restarts += 1
+        self._soonest = None
+        del self._offsets[:-1]
         now = time.time()
         for link in self._links:
             # Those not heard get theirs as they come back.
@@ -3556,8 +3578,9 @@ class MavlinkLink(QThread):
             # Drawn for one link only, opened again after a break. Each of
             # several says for itself that it is lost.
             "silent_s": self._note_silence(now) if len(out) == 1 else 0.0,
-            "old_s": self._note_old_data(
+            "old_s": max(self._note_old_data(
                 active.health.loss_pct if active else 0.0),
+                self._note_late()),
             "heard_ago": self.heard_ago(),
         })
 
@@ -5489,6 +5512,73 @@ class MavlinkLink(QThread):
         self._shown_old = old
         return max((now - self._shown_at[kind] for kind in old), default=0.0)
 
+    LATE_S = 2.0
+    LATE_FOR_S = 5.0
+
+    def _note_late(self):
+        """How old the aircraft's data is because it comes late, if that is too
+        much and lasts. Once a second.
+
+        A radio that carries everything, but late, loses nothing and is never
+        silent: "loss 0.0%" and CONNECTED stood over a place 160 m behind
+        the aircraft (2026-12-31).
+
+        Each attitude has the aircraft's clock in it, which says how much
+        later it comes than the soonest one did - if that clock and the PC's
+        run alike. They need not, and a simulator's can stand still. So it
+        only makes suspicious: then the aircraft is asked (TIMESYNC, which
+        draws an answer and changes nothing there), and one that comes within
+        LATE_S proves that nothing is so late. See _note_time_answer.
+
+        Late already on connecting, it cannot be seen.
+        """
+        now, silent = time.monotonic(), self.heard_ago() or 0.0
+        came, self._offsets = self._offsets, []
+        if came:
+            soonest = min(came)
+            if self._soonest is None or soonest < self._soonest:
+                self._soonest = soonest
+            self._behind = soonest - self._soonest
+        elif not self._late:
+            # Nothing new to judge by. A fade is for _note_silence to tell.
+            if silent >= 2.0:
+                self._late_since = None
+            return 0.0
+        if (not self._said_connected
+                or self._behind < self.LATE_S / (2.0 if self._late else 1.0)):
+            if self._late and self._said_connected:
+                self.status_text_update.emit(
+                    "The aircraft's data comes in time again", 6)
+            self._late, self._late_since = False, None
+            self._time_asks = []
+            return 0.0
+        if self._late_since is None:
+            self._late_since = now
+        elif not self._late and now - self._late_since >= self.LATE_FOR_S:
+            self._late = True
+            self.status_text_update.emit(
+                "The aircraft's data comes %.0f s late - what is shown is how "
+                "it was then" % self._behind, 4)
+        if (not self._time_asks or now - self._time_asks[-1] / 1e9
+                >= (5.0 if self._late else 0.9)):
+            self._time_asks.append(time.monotonic_ns())
+            try:
+                with self._send_lock:
+                    self.master.mav.timesync_send(0, self._time_asks[-1])
+            except Exception:
+                pass        # seen to: it is asked again
+        return self._behind + silent if self._late else 0.0
+
+    def _note_time_answer(self, msg):
+        """The aircraft's answer to _note_late, with the question's own time
+        in it. Both ways took it less than LATE_S: so does the data. Then it
+        was the clocks, and they are compared anew."""
+        if (msg.get_srcSystem() == self.master.target_system
+                and msg.get_srcComponent() == self.master.target_component
+                and msg.ts1 in self._time_asks
+                and time.monotonic() - msg.ts1 / 1e9 < self.LATE_S):
+            self._offsets, self._soonest, self._behind = [], None, 0.0
+
     DATA_AGAIN_TIMES = 5
     DATA_AGAIN_EVERY_S = 10.0
     DATA_FINE_S = 60.0
@@ -5602,7 +5692,7 @@ class MavlinkLink(QThread):
             "loss_pct": loss,
             "errors": errors,
             "silent_s": self._note_silence(now),
-            "old_s": self._note_old_data(loss),
+            "old_s": max(self._note_old_data(loss), self._note_late()),
             "heard_ago": self.heard_ago(),
         })
 
