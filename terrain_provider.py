@@ -327,7 +327,8 @@ class TerrainProvider:
         except OSError as e:
             # Not a reason not to start. What is loaded is then used from
             # memory and not kept, as when a tile cannot be written.
-            print("Terrain cannot be kept on the disk: %s" % e, flush=True)
+            print("Terrain cannot be kept on the disk: %a" % str(e),
+                  flush=True)
         self._tiles = OrderedDict()  # key -> _TileData, most-recently-used last
         # Two different things that used to share one set. Land the store
         # says it has no tile for, in either set, will not grow one, and

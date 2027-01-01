@@ -59,7 +59,7 @@ def data_dir() -> Path:
     except OSError as e:
         # Not a reason not to start: everything kept there does without it
         # when it cannot be written.
-        print("No folder for the data: %s" % e, flush=True)
+        print("No folder for the data: %a" % str(e), flush=True)
     return path
 
 

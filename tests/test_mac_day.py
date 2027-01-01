@@ -18,6 +18,7 @@
    window went behind the main one after it, and two lists were cut off.
 """
 
+import io
 import os
 import pathlib
 import re
@@ -447,6 +448,25 @@ try:
 except OSError as e:
     note("nor is one that cannot be made at all a reason not to start",
          False, repr(e))
+# What is said about it may go into a file that takes Windows's old letters
+# only. One it did not have ended the program as it started.
+strange = in_the_way.with_name("\u015f")
+strange.write_text("x")
+terrain_provider.CACHE_DIR = strange / "terrain_cache"
+os.environ["LOCALAPPDATA"] = os.environ["HOME"] = str(strange)
+for what, start in (("the ground", terrain_provider.TerrainProvider),
+                    ("the folder itself", app_paths.data_dir)):
+    kept, sys.stdout = sys.stdout, io.TextIOWrapper(io.BytesIO(), "cp1252")
+    wrong = None
+    try:
+        start()
+    except (OSError, UnicodeError) as e:
+        wrong = ascii(e)
+    said = sys.stdout.buffer.getvalue() if wrong is None else b""
+    sys.stdout = kept
+    note("and saying so is none either, in any letters: " + what,
+         wrong is None and b"u015f" in said, wrong or said)
+terrain_provider.CACHE_DIR = there
 app_paths.is_frozen = before[0]
 os.environ.clear()
 os.environ.update(before[1])
