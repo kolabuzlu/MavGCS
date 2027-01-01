@@ -484,7 +484,7 @@ for lost, want in ((0, 1), (2, 3), (99, 0)):
             abs(link._home_lat - 40.7) < 1e-6 and asked() == want,
             (link._home_lat, asked()))
     else:
-        note("never answered: told, and no more asked",
+        note("never answered: told, and now asked less often",
              beats(plane, 4.0, lambda: heard("may be the old one"))
              and link._home_until is None, said[-1:])
 

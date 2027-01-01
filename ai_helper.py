@@ -121,6 +121,8 @@ ENDS = [(re.compile(p), kind, state, said, title)
     (r"Home change accepted$", "home", OK, CONFIRMED, None),
     (r"Home change refused", "home", BAD, REFUSED, None),
     (r"No reply to the home change", "home", WARN, UNCONFIRMED, None),
+    (r"Home was NOT moved there", "home", BAD, "Not done. Home is where the "
+     "plane says it is.", None),
     (r"The aircraft took the new home but has not said where", "home", WARN,
      "Taken, but the plane has not said where home is", "Move home"),
     (r"Mission uploaded \(\d+ waypoints\), mode not changed \((.+?)\)",
@@ -598,7 +600,7 @@ class OrderLog:
             # The parameters' own summary: good only if all were taken.
             state = OK if re.match(r"\d+ written$", said) else WARN
         order = self._waiting(kind)
-        if order is None and kind == "act":
+        if order is None and kind in ("act", "home"):
             order = self._open(kind)    # given up on, and heard of now
         if order is None:
             if title is None:

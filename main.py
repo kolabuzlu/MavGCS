@@ -5111,6 +5111,7 @@ class MainWindow(QMainWindow):
         # the scene by the playback delay - rolling out of a turn, the
         # horizon line levelled a second before the ground did.
         self._home_pos = None       # (lat, lon) once the vehicle reports it
+        self._home_wanted = None    # a home change that is not answered yet
         self._hud_history = deque(maxlen=240)
         # Where the aircraft has actually been, as (metres flown, AMSL),
         # so the AGL panel can draw the climb and descent it really did
@@ -5759,7 +5760,13 @@ class MainWindow(QMainWindow):
         self.map_view.set_return_home(
             state, text, f"{need_s} of {have_s} mAh", percent)
 
+    def on_home_in_doubt(self):
+        """Moved or not: nothing is measured to the old home any more."""
+        self._home_pos = None
+        self._return_home.set_distance(None)
+
     def on_home_position(self, lat, lon, alt_amsl):
+        self._tell_home_change(lat, lon)
         self._home_pos = (lat, lon)     # marked in the exported KMZ too
         if self._flight_stats.running:
             self._flight_homes.append(
@@ -5771,6 +5778,24 @@ class MainWindow(QMainWindow):
         # changes all of them.
         self._recheck_waypoint_terrain()
         self._recheck_fence_containment()
+
+    def _is_wanted_home(self, lat, lon):
+        return max(abs(lat - self._home_wanted[0]),
+                   abs(lon - self._home_wanted[1])) < 1e-6
+
+    def _tell_home_change(self, lat, lon):
+        """What became of a home change that drew no answer."""
+        timer = self._home_move_timer
+        if self._home_wanted is None or (
+                timer is not None and timer.isActive()):
+            return                      # its answer may still come
+        taken, self._home_wanted = self._is_wanted_home(lat, lon), None
+        if taken:
+            self.on_command_feedback("Home change accepted")
+        else:
+            self.on_command_feedback(
+                "Home was NOT moved there - the aircraft says that home is "
+                "at %.6f, %.6f" % (lat, lon))
 
     def _recheck_waypoint_terrain(self):
         """Ask whether any waypoint is at or below the ground under it.
@@ -6771,6 +6796,12 @@ class MainWindow(QMainWindow):
             self.mode_panel.set_active_mode(status_dict["mode"])
             self._mode = status_dict["mode"]
             self._return_home.set_mode(self._mode)
+            if self._mode == "MANUAL":
+                # The one mode in which ArduPlane says nothing of a target:
+                # the distance and the line of the mode before stood still.
+                self.telemetry.set_value("wp_dist", "--")
+                self.map_view.set_nav_target(0.0, 0.0)
+                self._wp_dist = self._wp_bearing = None
             self._push_eta()
             self._mark_active_waypoint()
             self._set_act_ready(self._mode == "AUTO")
@@ -7753,9 +7784,8 @@ class MainWindow(QMainWindow):
         # already - see MavlinkLink._terrain_event.
         self.map_view.set_terrain_upload_state("idle")
 
-    # How long to wait for the vehicle to answer a home change before
-    # putting the marker back. Without this a command that draws no reply
-    # leaves an amber house sitting somewhere home is not.
+    # How long to wait for the vehicle to answer a home change before asking
+    # it where home is. No answer does not say that it was not moved.
     HOME_MOVE_TIMEOUT_MS = 6000
 
     def on_home_moved(self, lat, lon):
@@ -7768,7 +7798,7 @@ class MainWindow(QMainWindow):
         """
         link = self._require_link()
         if link is None:
-            self.map_view.revert_home()
+            self._revert_home()
             return
 
         where = ""
@@ -7788,7 +7818,7 @@ class MainWindow(QMainWindow):
             QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
-            self.map_view.revert_home()
+            self._revert_home()
             return
 
         # The ground height there decides the new home's altitude, and
@@ -7809,7 +7839,7 @@ class MainWindow(QMainWindow):
         """Ground height in hand (or not), ask the vehicle to move home."""
         link = self._require_link()
         if link is None:
-            self.map_view.revert_home()
+            self._revert_home()
             return
         if elevation is None:
             # No terrain data there. The old home's height is a poor guess
@@ -7824,29 +7854,51 @@ class MainWindow(QMainWindow):
         link.set_home(lat, lon, alt)
 
         # The marker stays amber until the vehicle says something. If it
-        # says nothing, put it back.
+        # says nothing, it is asked where home is.
+        self._home_wanted = (lat, lon)
         if self._home_move_timer is None:
             self._home_move_timer = QTimer(self)
             self._home_move_timer.setSingleShot(True)
             self._home_move_timer.timeout.connect(self._home_move_timed_out)
         self._home_move_timer.start(self.HOME_MOVE_TIMEOUT_MS)
 
+    def _revert_home(self):
+        """The marker back to where home is - if that is known."""
+        if self._home_pos is not None:
+            self.map_view.revert_home()
+
     def _home_move_timed_out(self):
+        """The order or its answer was lost, and it cannot be told which.
+
+        The marker went back to the old home here, as if confirmed, with the
+        new one in the aircraft: RTL then flew somewhere else.
+        """
+        if self._home_wanted is None:
+            return                      # connected anew since
+        if self._home_pos is not None and self._is_wanted_home(
+                *self._home_pos):
+            # Only the OK was lost: it has said that home is there.
+            self._tell_home_change(*self._home_pos)
+            return
         self.on_command_feedback(
-            "No reply to the home change - putting the marker back")
-        self.map_view.revert_home()
+            "No reply to the home change - home may be the old one or the "
+            "new one" + (
+                ". Asking the aircraft..." if self.link is not None else ""))
+        if self.link is not None:
+            self.link.home_unanswered()
 
     def on_set_home_result(self, accepted, detail):
         """What the vehicle made of the home change."""
         if self._home_move_timer is not None:
             self._home_move_timer.stop()
+        self._home_wanted = None
         if accepted:
             # The marker is not moved here. The vehicle has been asked
             # where home is now, and its answer draws it.
             self.on_command_feedback("Home change accepted")
         else:
             self.on_command_feedback("Home change refused (%s)" % detail)
-            self.map_view.revert_home()
+            self._revert_home()
 
     # Above this, the meter goes amber: a link losing more than a frame in
     # fifty is not comfortable, and it is worth noticing before it becomes
@@ -8624,6 +8676,7 @@ class MainWindow(QMainWindow):
         # Home belongs to the vehicle we were talking to, not the next one,
         # and so do its height and the clearances measured from it.
         self.map_view.clear_home()
+        self._home_wanted = None
         self._home_alt_amsl = None
         self._recheck_waypoint_terrain()
         self._last_agl = None
@@ -8646,6 +8699,7 @@ class MainWindow(QMainWindow):
         self.link.turn_rate_update.connect(self.on_turn_rate)
         self.link.home_bearing_update.connect(self.on_home_bearing)
         self.link.home_position_update.connect(self.on_home_position)
+        self.link.home_in_doubt.connect(self.on_home_in_doubt)
         self.link.elevator_update.connect(self._on_elevator)
         self.link.pitch_integrator_update.connect(self._on_pitch_integrator)
         self.link.trim_throttle_update.connect(self._on_trim_throttle)

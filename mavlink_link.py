@@ -503,6 +503,7 @@ class MavlinkLink(QThread):
     # Which way home lies, for the arrow on the compass. -1 when the vehicle
     # is close enough that the bearing is meaningless.
     home_bearing_update = Signal(float)          # deg, or -1
+    home_in_doubt = Signal()        # a home change, and no word on it
 
     # Where the elevator is actually being held. In steady level flight
     # that position IS the balance: a nose-heavy aircraft carries up
@@ -868,6 +869,8 @@ class MavlinkLink(QThread):
         # When to ask again, for as long as it is not known at all. None: it
         # is known, or the aircraft says that it has none.
         self._home_ask_next = None
+        # A home change without an answer: it may be the old one or the new.
+        self._home_open = self._home_unheard = False
         self._full_telemetry = full_telemetry
         self._home_lat = None
         # Arming is when ArduPilot sets home, so an arm is the cue to ask
@@ -1610,7 +1613,8 @@ class MavlinkLink(QThread):
 
                 # ArduPilot without a position is not a place to measure from:
                 # home came out thousands of kilometres away.
-                if self._home_lat is not None and not no_position(lat, lon):
+                if (self._home_lat is not None and not self._home_open
+                        and not no_position(lat, lon)):
                     dist_home = self._haversine_m(lat, lon, self._home_lat, self._home_lon)
                     self.status_update.emit({"dist_home": f"{dist_home:.2f}"})
                     self.home_distance_update.emit(dist_home)
@@ -1621,7 +1625,7 @@ class MavlinkLink(QThread):
                         self._bearing_deg(lat, lon, self._home_lat, self._home_lon)
                         if dist_home > 15.0 else -1.0
                     )
-                elif self._home_lat is None:
+                elif self._home_lat is None or self._home_open:
                     # Not known. What stands there is from before connecting
                     # again, and does not move with the aircraft.
                     self.status_update.emit({"dist_home": "--"})
@@ -2224,7 +2228,7 @@ class MavlinkLink(QThread):
                 # level, not above the ground and not relative to
                 # anything - which is exactly what is wanted here.
                 alt_amsl = msg.altitude / 1000.0
-                moved = (self._home_lat is None
+                moved = (self._home_lat is None or self._home_open
                          or abs(lat - self._home_lat) > 1e-7
                          or abs(lon - self._home_lon) > 1e-7
                          or self._home_alt is None
@@ -2234,6 +2238,7 @@ class MavlinkLink(QThread):
                 self._home_alt = alt_amsl
                 self._home_until = None
                 self._home_ask_next = None
+                self._home_open = False
                 # Only on a real change: this arrives again every time it is
                 # re-requested, and redrawing an unmoved marker is noise.
                 if moved:
@@ -6222,6 +6227,18 @@ class MavlinkLink(QThread):
     HOME_FOR_S = 10.0
     HOME_ASK_EVERY_S = 3.0
 
+    def home_unanswered(self):
+        """No answer to a home change. _drive_home sees to it."""
+        self._home_unheard = True
+
+    def _doubt_home(self, ask_at):
+        """It may be the old one or the new: neither is shown as home, and
+        the aircraft is asked until it says. Asked only - to move home is
+        not sent again."""
+        self._home_open = True
+        self._home_ask_next = ask_at
+        self.home_in_doubt.emit()
+
     def _drive_home(self, now):
         """Ask again where a home just changed is, until the aircraft says.
 
@@ -6231,6 +6248,9 @@ class MavlinkLink(QThread):
         And where it is at all, until that is known: asked for twice on
         connecting in the air, and with both lost never again.
         """
+        if self._home_unheard:
+            self._home_unheard = False
+            self._doubt_home(now)
         if (self._home_ask_next is not None and now >= self._home_ask_next
                 and self.master is not None):
             self._home_ask_next = now + self.HOME_ASK_EVERY_S
@@ -6239,6 +6259,7 @@ class MavlinkLink(QThread):
             return
         if now >= self._home_until:
             self._home_until = None
+            self._doubt_home(now + self.HOME_ASK_EVERY_S)
             self.command_feedback.emit(
                 "The aircraft took the new home but has not said where it is "
                 "- the home on the map may be the old one")
