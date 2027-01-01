@@ -110,7 +110,7 @@ ENDS = [(re.compile(p), kind, state, said, title)
     (r"No answer to the fly-to", "goto", WARN, NOT_HEARD, None),
     (r"ACT waypoint (\d+): confirmed by the aircraft", "act", OK, CONFIRMED,
      None),
-    (r"The aircraft went on to waypoint (\d+) - not repeating", "act", WARN,
+    (r"The aircraft went on to waypoint (\d+)", "act", WARN,
      "The plane went on to waypoint {0}", None),
     (r"Leaving AUTO - not repeating waypoint", "act", WARN,
      "Stopped: leaving AUTO", None),
@@ -598,6 +598,8 @@ class OrderLog:
             # The parameters' own summary: good only if all were taken.
             state = OK if re.match(r"\d+ written$", said) else WARN
         order = self._waiting(kind)
+        if order is None and kind == "act":
+            order = self._open(kind)    # given up on, and heard of now
         if order is None:
             if title is None:
                 return

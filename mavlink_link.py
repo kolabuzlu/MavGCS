@@ -352,6 +352,19 @@ class _Turn:
         self.heights = {}               # number -> (height, frame) it has
 
 
+class _LateWaypoint:
+    """A waypoint asked for with ACT and given up on, while the aircraft may
+    have gone there unheard. See MavlinkLink._drive_late_waypoint.
+    """
+
+    def __init__(self, wanted, before, items):
+        self.wanted = wanted
+        self.before = before            # the one it was flying to then
+        self.items = items              # of the mission it was asked in
+        self.heard_at = None            # when it was heard on the wanted one
+        self.left = None                # where it last was on the one before
+
+
 class _FenceDrop:
     """The fence points Clear has asked the aircraft to forget.
 
@@ -969,6 +982,11 @@ class MavlinkLink(QThread):
         self._wp_before = None
         self._wp_retry_next = 0.0
         self._wp_retry_until = 0.0
+        # ACT given up on, until the aircraft is heard on that waypoint
+        # after all: see _drive_late_waypoint. And where it was as it last
+        # named the waypoint it was flying to.
+        self._wp_late = None
+        self._leg_fix = None
         self._mission_now = None        # by the aircraft's last word
         self._mission_heard_at = 0.0    # and when that was
         # The waypoint the aircraft was on when a mission just sent was to
@@ -1018,6 +1036,7 @@ class MavlinkLink(QThread):
         self._fix = None                # where the aircraft last was,
         self._fix_at = 0.0              # and when
         self._fix_speed = 0.0           # over the ground, m/s
+        self._fix_told = None           # by its clock: (ms, place, speed)
         # When the aircraft last sent anything, and since when it has not,
         # once that has been said.
         self._heard_at = 0.0
@@ -1564,6 +1583,8 @@ class MavlinkLink(QThread):
                 heading = msg.hdg / 100.0 if msg.hdg != 65535 else 0.0
                 self._fix_speed = math.hypot(msg.vx, msg.vy) / 100.0
                 self._fix, self._fix_at = (lat, lon), time.time()
+                self._fix_told = (msg.time_boot_ms, self._fix,
+                                  self._fix_speed)
 
                 # AMSL first, deliberately. Both come out of this one
                 # message, but the flight track records a point the moment
@@ -6436,6 +6457,7 @@ class MavlinkLink(QThread):
         self._alt_order = None
         with self._send_lock:
             act, self._wp_wanted = self._wp_wanted, None
+            self._wp_late = None
         if act is not None:
             # Of the mission before this one: sent again, it took the
             # aircraft to the waypoint of that number in this one.
@@ -6864,7 +6886,7 @@ class MavlinkLink(QThread):
         """Something else is wanted now. Under the lock, or on the link's
         thread."""
         self._goto = self._alt_order = self._auto_order = None
-        self._auto_due = self._turn = None
+        self._auto_due = self._turn = self._wp_late = None
 
     def _drop_order(self, order):
         if order is self._goto:
@@ -7719,6 +7741,15 @@ class MavlinkLink(QThread):
         self._mission_heard_at = time.time()
         if self._begin_from is not None and seq not in (0, self._begin_from):
             self._begin_from = None     # on 1, or past it by now
+        left, self._leg_fix = self._leg_fix, self._fix_told
+        late = self._wp_late
+        if late is not None:
+            if seq != late.wanted:
+                late.heard_at = None
+                if seq != late.before:
+                    self._wp_late = None        # on to another one
+            elif late.heard_at is None:
+                late.left, late.heard_at = left, self._mission_heard_at
         wanted = self._wp_wanted
         if wanted is None:
             return
@@ -7736,6 +7767,7 @@ class MavlinkLink(QThread):
         """Ask for the waypoint again, or give up on it."""
         wanted = self._wp_wanted
         if wanted is None or self.master is None:
+            self._drive_late_waypoint()
             return
         if self._vehicle_mode != "AUTO" or self._mode_wanted not in (
                 None, "AUTO"):
@@ -7745,6 +7777,8 @@ class MavlinkLink(QThread):
                 f"Leaving AUTO - not repeating waypoint {wanted}")
         elif now >= self._wp_retry_until:
             self._wp_wanted = None
+            self._wp_late = _LateWaypoint(wanted, self._wp_before,
+                                          self._mission_items)
             self.command_feedback.emit(
                 f"Waypoint {wanted} was not confirmed - too much of the link "
                 f"is being lost. Press ACT again.")
@@ -7755,6 +7789,47 @@ class MavlinkLink(QThread):
             with self._send_lock:
                 if self._wp_wanted == wanted:
                     self._send_waypoint(wanted)
+
+    def _drive_late_waypoint(self):
+        """Given up on, and now the aircraft says that it flies there.
+
+        "Press ACT again" is wrong from then on: pressed after that waypoint
+        it turns the aircraft back. Confirmed it is only if the aircraft
+        cannot have come there by itself. Nothing is sent for this.
+        """
+        late = self._wp_late
+        if late is None or late.heard_at is None or (
+                min(self._fix_at, self._vehicle_hb_at) <= late.heard_at):
+            return                      # where it is, and its mode, since then
+        self._wp_late = None
+        if (self._vehicle_mode != "AUTO" or not late.items
+                or self._mission_items is not late.items):
+            return
+        if self._turned_by_act(late):
+            self.command_feedback.emit(
+                f"ACT waypoint {late.wanted}: confirmed by the aircraft")
+        else:
+            self.command_feedback.emit(
+                f"The aircraft went on to waypoint {late.wanted}")
+
+    def _turned_by_act(self, late):
+        """Whether the way over the waypoint it was flying to is longer than
+        the aircraft can have flown, by its own clock. By itself it goes to
+        no other before it has reached that one, see REACHED_FROM_S."""
+        if late.before is None or not 0 < late.before < len(late.items):
+            return False
+        *over, kind = late.items[late.before]
+        if kind == "LOITER":
+            return True     # never left by itself: see MISSION_COMMANDS
+        if kind != "WAYPOINT" or late.left is None:
+            return False
+        left_ms, left, left_speed = late.left
+        ms, here, speed = self._fix_told
+        seconds = (ms - left_ms) / 1000.0
+        way = (self._haversine_m(*left, *over)
+               + self._haversine_m(*over, *here))
+        return seconds > 0 and way > max(25.0, left_speed, speed) * (
+            seconds + 2 * self.REACHED_FROM_S)
 
     # Where an aborted landing goes. RTL climbs to RTL_ALTITUDE and heads
     # for home or the nearest rally point, which is the behaviour of a
