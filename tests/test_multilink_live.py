@@ -186,6 +186,7 @@ print("6b. choosing a link by hand")
 # The user asked for it: "implement manual selection ... or an auto
 # selection". Chosen by hand, a link is kept however the others compare;
 # it is left only while silent, and returned to when it works again.
+time.sleep(0.05)    # a clock in steps of 16 ms: not in the last message's step
 t_m = time.time()
 link.choose_link("udpin:0.0.0.0:%d" % pb)
 note("a link chosen by hand is used at once",
@@ -339,6 +340,7 @@ note("moves to the quicker link",
      said("Link", t_s))
 note("and says by how much",
      bool(said("quicker than UDP %d" % pa, t_s)), said("now using", t_s))
+time.sleep(0.05)    # as in 6b
 A.delay = 0.0
 t_e = time.time()
 time.sleep(4.0)
