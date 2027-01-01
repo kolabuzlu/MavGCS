@@ -349,7 +349,7 @@ from pymavlink import mavutil     # for the SYS_STATUS sensor bit names
 from mavlink_link import (MavlinkLink, PLANE_MODES, no_position,
                           same_param_value)
 import multilink
-from artificial_horizon import ArtificialHorizon
+from artificial_horizon import ArtificialHorizon, opens_wider
 from map_view import MapView
 import terrain_provider
 from terrain_provider import (TerrainRadarWorker, WaypointTerrainWorker,
@@ -1900,6 +1900,10 @@ class NumberBox(QDoubleSpinBox):
     A real thousand, 1,200 where that is how it is written, stays one.
     """
 
+    # Qt put the number in itself. Its line does not say so, and a window that
+    # goes by what is typed left OK grey beside a good number.
+    put_in = Signal(str)
+
     # Set for a box that shows a whole number whole, with no ".0" to it.
     whole = False
 
@@ -1971,8 +1975,9 @@ class NumberBox(QDoubleSpinBox):
         number = self._outside(self.text())
         if number is not None:
             self.setValue(number)       # the nearest it takes
-            return
-        super().stepBy(steps)
+        else:
+            super().stepBy(steps)
+        self.put_in.emit(self.text())
 
     def validate(self, text, pos):
         if self._outside(text) is not None:
@@ -2006,7 +2011,7 @@ class AskedNumber(NumberBox):
         if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                 and not self.hasAcceptableInput() and not self.outside()):
             self.setValue(self.value())
-            self.editingFinished.emit()
+            self.put_in.emit(self.text())
             return
         super().keyPressEvent(event)
 
@@ -2049,8 +2054,7 @@ def ask_number(parent, title, label, value, minValue, maxValue, decimals,
         limits.setVisible(box.outside())
 
     box.lineEdit().textChanged.connect(typed)
-    # A number brought back into an emptied box does not count as typed.
-    box.editingFinished.connect(lambda: typed(""))
+    box.put_in.connect(typed)
     for widget in (text, box, limits, buttons):
         layout.addWidget(widget)
     box.setFocus()
@@ -2093,6 +2097,7 @@ class FlyToDialog(QDialog):
         self.error_label.setWordWrap(True)
         form.addRow(self.error_label)
         self.alt_spin.lineEdit().textChanged.connect(self._altitude_typed)
+        self.alt_spin.put_in.connect(self._altitude_typed)
 
         buttons = QDialogButtonBox()
         self.fly_btn = buttons.addButton("Fly", QDialogButtonBox.AcceptRole)
@@ -2586,6 +2591,8 @@ class ParametersDialog(QDialog):
                     fh.write("%s,%s\n" % (name,
                                           format_param_value(value, ptype)))
         except OSError as e:
+            # Or the line went on saying that the one before was saved.
+            self.status_label.setText("Not saved")
             QMessageBox.warning(self, "Could not save",
                                 "Writing the file failed: %s" % e)
             return
@@ -3463,6 +3470,7 @@ class MissionStartDialog(QDialog):
         layout.addWidget(buttons)
         self._ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.alt_spin.lineEdit().textChanged.connect(self._altitude_typed)
+        self.alt_spin.put_in.connect(self._altitude_typed)
 
         # The altitude is what gets typed; the frame is usually left alone.
         self.alt_spin.setFocus()
@@ -4236,9 +4244,7 @@ class ConnectionPanel(QGroupBox):
         self.baud_combo.addItems(self.BAUD_RATES)
         self.baud_combo.setCurrentText("57600")
         if MACOS:
-            # There the opened list is no wider than the box: "115200" was
-            # cut to "11520". The box itself stays as it is.
-            self.baud_combo.view().setMinimumWidth(110)
+            opens_wider(self.baud_combo, 110)
         self.field2_stack.addWidget(self.port_edit)   # index 0
         self.field2_stack.addWidget(self.baud_combo)  # index 1
 

@@ -62,6 +62,20 @@ def _hud_font(*args):
     return font
 
 
+def opens_wider(box, width):
+    """macOS only: a list that is this wide once it is open.
+
+    There it is no wider than its box, and the tick marks left no room for
+    3S, 4S and 6S, nor for the last figure of 115200. Only as it opens: the
+    closed box stays as it is, to the pixel.
+    """
+    def open_it():
+        box.view().setMinimumWidth(width)
+        QComboBox.showPopup(box)
+
+    box.showPopup = open_it
+
+
 class ArtificialHorizon(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -100,9 +114,7 @@ class ArtificialHorizon(QWidget):
             "QComboBox QAbstractItemView { background-color: #0f0f0f; color: white; }"
         )
         if MACOS:
-            # There the opened list is no wider than the box, and its tick
-            # marks left no room for 3S, 4S and 6S.
-            self.cell_selector.view().setMinimumWidth(80)
+            opens_wider(self.cell_selector, 80)
         self.cell_selector.currentTextChanged.connect(self._on_cell_count_changed)
         self._position_battery_widgets()
 

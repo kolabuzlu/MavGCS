@@ -47,7 +47,7 @@ from PySide6.QtQml import QJSEngine
 from PySide6.QtTest import QTest
 from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWidgets import (QApplication, QDialogButtonBox, QDoubleSpinBox,
-                               QFileDialog, QMessageBox, QWidget)
+                               QFileDialog, QLabel, QMessageBox, QWidget)
 
 import app_paths
 import artificial_horizon
@@ -120,6 +120,7 @@ class Nobody(Plane):
 FENCE = [(40.0, 29.0), (40.1, 29.0), (40.1, 29.1)]
 real_ask = app_main.ask_number
 app_main.ask_number = lambda *_a, **_k: (100.0, True)
+real_start = app_main.MissionStartDialog.ask
 app_main.MissionStartDialog.ask = staticmethod(
     lambda *_a, **_k: (100.0, "RELATIVE", "RTL", True))
 
@@ -371,11 +372,59 @@ def type_it():
 
 QTimer.singleShot(200, type_it)
 got = app_main.ask_number(w, "Change Speed", "New speed:", 22.0, 1.0, 100.0, 1)
+# With the region's own decimal point: "22,0" on a computer set to Turkish.
+SHOWN = w.locale().toString(22.0, "f", 1)
 note("emptied: nothing to accept", seen[0] == ("", False, True), seen[0])
 note("Enter brings the number back, and OK with it",
-     seen[1] == ("22.0", True, True), seen[1])
+     seen[1] == (SHOWN, True, True), seen[1])
 note("and only the next Enter takes it", got == (22.0, True)
-     and seen[2:] == [("22.0", True, False)], (got, seen[2:]))
+     and seen[2:] == [(SHOWN, True, False)], (got, seen[2:]))
+
+
+def then_arrow_up(typed, ask):
+    """[OK usable, warning shown, number in the box] after typing that and
+    pressing the arrow key."""
+    found = []
+
+    def go():
+        window = app.activeModalWidget()
+        box = [b for b in window.findChildren(QDoubleSpinBox)
+               if b.isVisible()][0]
+        ok = (window.findChild(QDialogButtonBox).button(
+            QDialogButtonBox.StandardButton.Ok)
+            or getattr(window, "fly_btn", None))
+        box.lineEdit().selectAll()
+        if typed:
+            QTest.keyClicks(box, typed)
+        else:
+            QTest.keyClick(box, Qt.Key.Key_Delete)
+        QTest.keyClick(box, Qt.Key.Key_Up)
+        app.processEvents()
+        found.extend([ok.isEnabled(), any(
+            text.isVisible() and "Allowed here" in text.text()
+            for text in window.findChildren(QLabel)), box.value()])
+        window.reject()
+
+    QTimer.singleShot(200, go)
+    ask()
+    return found
+
+
+def speed():
+    app_main.ask_number(w, "Change Speed", "New speed:", 22.0, 1.0, 100.0, 1)
+
+
+for what, typed, ask, number in (
+        ("Change Speed, emptied", "", speed, 22.0),
+        ("Change Speed, 150", "150", speed, 100.0),
+        ("Fly to Lat / Lon, 5000", "5000",
+         lambda: app_main.FlyToDialog(100.0, w).exec(), 1000.0),
+        ("Start Mission, 50000", "50000",
+         lambda: real_start(w, 2, 120.0, "RELATIVE", "RTL", absolute=None),
+         1000.0)):
+    got = then_arrow_up(typed, ask)
+    note(what + ", arrow up: the number is good, and OK with it",
+         got == [True, False, number], got)
 
 
 print("7. a data folder that takes nothing")
@@ -431,8 +480,18 @@ for mac in (False, True):
     window._save()
     bar, horizon = (app_main.ConnectionPanel(),
                     artificial_horizon.ArtificialHorizon())
-    lists = (bar.baud_combo.view().minimumWidth(),
-             horizon.cell_selector.view().minimumWidth())
+    bar.field2_stack.setCurrentIndex(1)
+    lists = []
+    for home, box in ((bar, bar.baud_combo), (horizon, horizon.cell_selector)):
+        home.show()
+        spin(0.1)
+        closed = box.view().minimumWidth()
+        QTest.mouseClick(box, Qt.MouseButton.LeftButton)
+        spin(0.1)
+        lists.append((closed, box.view().minimumWidth(),
+                      box.view().isVisible()))
+        box.hidePopup()
+        home.hide()
     if mac:
         note("parameters are offered a folder that can be written",
              pathlib.Path(asked_for[0]).is_absolute()
@@ -440,13 +499,21 @@ for mac in (False, True):
              asked_for)
         note("their window is in front again", front == ["raised", "active"],
              front)
-        note("the two lists are as wide as what is in them",
-             lists == (110, 80), lists)
+        note("the two lists are as wide as what is in them, once open",
+             lists == [(0, 110, True), (0, 80, True)], lists)
     else:
         note("everywhere else all of it is as it was",
              asked_for == ["parameters.param"] and not front
-             and lists == (0, 0), (asked_for, front, lists))
+             and lists == [(0, 0, True)] * 2, (asked_for, front, lists))
 app_main.MACOS, artificial_horizon.MACOS = was
+QFileDialog.getSaveFileName = staticmethod(
+    lambda *_a: (str(in_the_way / "a.param"), ""))
+QMessageBox.warning = staticmethod(lambda *_a: None)
+window.status_label.setText("Saved 1 parameters to somewhere else")
+window._save()
+note("a save that failed does not leave the line saying Saved",
+     not window.status_label.text().startswith("Saved"),
+     window.status_label.text())
 
 
 print("FAILED: %s" % "; ".join(fails) if fails else "All passed")
