@@ -108,7 +108,10 @@ class Flight:
         air.heard.clear()
 
     def _hear(self, text):
-        self.said.append(text)
+        # MavGCS asks for the home position by itself now and then, and the
+        # answer can come right after the words looked for here.
+        if not text.startswith("ACK: MAV_CMD_GET_HOME_POSITION"):
+            self.said.append(text)
         self.log.hear(text, time.monotonic())
 
     def wait(self, ready, seconds=3.0):
@@ -314,8 +317,9 @@ with Flight() as it:
     it.given_up()
     it.air.lost = False
     it.air.say(M.MAVLink_mission_current_message(4))
-    it.air.report()
     it.wait(lambda: it.link._mission_now == 4)
+    time.sleep(0.05)            # the clock can move in steps of 16 ms
+    it.air.report()
     time.sleep(0.2)
     note("its number heard, but not yet where it is: it waits",
          "was not confirmed" in it.said[-1], it.said[-1:])
