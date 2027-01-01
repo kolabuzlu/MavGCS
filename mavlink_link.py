@@ -1029,6 +1029,13 @@ class MavlinkLink(QThread):
         self._shown_missed = {}
         self._shown_old = set()         # said to be old
         self._old_looked = None
+        # When each kind of message last came, how often what stopped has
+        # been asked for, and when next. See _drive_data_again.
+        self._kinds_at = {}
+        self._data_asks = 0
+        self._data_next = None
+        self._data_fine_at = 0.0
+        self._data_asked_at = float("-inf")
         # Kept so a failed upload can be tried again without making
         # the pilot draw the whole thing a second time.
         self._fence_retry_left = 0
@@ -1285,6 +1292,8 @@ class MavlinkLink(QThread):
             self._drive_orders(now)
             # And where a home just changed is now.
             self._drive_home(now)
+            # And for its data, when that has stopped.
+            self._drive_data_again()
             # And the same for a terrain-following press.
             self._drive_terrain_follow(now)
             # And for a polygon added to a fence that was already on.
@@ -1507,6 +1516,7 @@ class MavlinkLink(QThread):
                     # is certainly another aircraft (None).
                     self._heard_at = time.time()
                     self._heard_mono = time.monotonic()
+                    self._kinds_at[mtype] = self._heard_mono
                     if mtype in self.SHOWN_DATA:
                         self._shown_at[mtype] = self._heard_mono
                         self._shown_missed[mtype] = 0.0
@@ -1923,8 +1933,10 @@ class MavlinkLink(QThread):
                     result_name = mavutil.mavlink.enums["MAV_RESULT"][msg.result].name
                 except (KeyError, AttributeError):
                     result_name = f"result {msg.result}"
-                if msg.command != mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE:
-                    # That one is asked by _drive_turn, not by the pilot.
+                if (msg.command != mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE
+                        and not self._answers_data_again(msg)):
+                    # Those are asked by _drive_turn and _drive_data_again,
+                    # not by the pilot.
                     self.command_feedback.emit(
                         f"ACK: {cmd_name} -> {result_name}")
                 about = (self._mode_answered() if msg.command
@@ -3579,7 +3591,11 @@ class MavlinkLink(QThread):
         """apply_stream_rates, on whichever link self.master is."""
         if self.master is None:
             return
+        self._send_intervals(self._wanted_intervals())
 
+    def _wanted_intervals(self):
+        """What the aircraft is asked for: {message: microseconds between
+        two, 0 for its own rate, -1 for none}."""
         wanted = dict(self.SUPPORTING_RATES)
         wanted["ATTITUDE"] = self._attitude_hz
         wanted["GLOBAL_POSITION_INT"] = self._position_hz
@@ -3598,7 +3614,9 @@ class MavlinkLink(QThread):
                 # 1 Hz is ample: no verdict is given on less than 30
                 # seconds of steady flight, and it costs about 33 B/s.
                 intervals["SERVO_OUTPUT_RAW"] = 1_000_000
+        return intervals
 
+    def _send_intervals(self, intervals):
         try:
             with self._send_lock:
                 for name, interval in intervals.items():
@@ -5470,6 +5488,66 @@ class MavlinkLink(QThread):
                 "The aircraft's data is coming again", 6)
         self._shown_old = old
         return max((now - self._shown_at[kind] for kind in old), default=0.0)
+
+    DATA_AGAIN_TIMES = 5
+    DATA_AGAIN_EVERY_S = 10.0
+    DATA_FINE_S = 60.0
+    DATA_ANSWER_S = 5.0
+
+    def _drive_data_again(self):
+        """Ask the aircraft for its data again when that has stopped.
+
+        What Connect asks for, how often to send a message, and nothing
+        else; and only for what came before and does not now. A few times at
+        most, then it is said: another ground station may have stopped it,
+        and that is not to be fought. They are given back once the data has
+        come for a minute.
+
+        Not into a radio that is silent, and not while a mode is on its way
+        up. (The user's wish, 2026-12-31.)
+        """
+        now = time.monotonic()
+        if self._shown_old:
+            self._data_fine_at = now
+            if (self._data_next is None
+                    and self._data_asks < self.DATA_AGAIN_TIMES):
+                self._data_next = now
+        elif (self._data_next is None
+                and now - self._data_fine_at >= self.DATA_FINE_S):
+            self._data_asks = 0
+        if (self._data_next is None or now < self._data_next
+                or self.master is None or not self._said_connected
+                or self._mode_wanted is not None
+                or (self.heard_ago() or 0.0) >= 2.0):
+            return
+        # Those that stopped together are asked for together.
+        gone = {kind: us for kind, us in self._wanted_intervals().items()
+                if us >= 0 and (kind in self._shown_old
+                                or now - self._kinds_at.get(kind, now)
+                                >= self.OLD_AFTER_S - 3.0)}
+        if not gone or self._data_asks >= self.DATA_AGAIN_TIMES:
+            self._data_next = None
+            if gone and self._shown_old:
+                self.status_text_update.emit(
+                    "The aircraft was asked %d times for its data and does "
+                    "not send it" % self._data_asks, 4)
+            return
+        self._data_asks += 1
+        if self._shown_old:
+            self.status_text_update.emit(
+                "Asking the aircraft for its data again (%d of %d)"
+                % (self._data_asks, self.DATA_AGAIN_TIMES), 6)
+        self._data_next = now + self.DATA_AGAIN_EVERY_S
+        self._data_asked_at = now
+        self._send_intervals(gone)
+
+    def _answers_data_again(self, ack):
+        """Is this only the aircraft's yes to _drive_data_again? It would
+        stand in place of the answer to what the pilot pressed."""
+        return (ack.command == mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
+                and ack.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
+                and time.monotonic() - self._data_asked_at
+                < self.DATA_ANSWER_S)
 
     def _emit_link_stats(self, now):
         """What the radio is actually carrying, once a second.
