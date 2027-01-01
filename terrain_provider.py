@@ -322,7 +322,12 @@ class TerrainProvider:
     """
 
     def __init__(self, on_status=None):
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            # Not a reason not to start. What is loaded is then used from
+            # memory and not kept, as when a tile cannot be written.
+            print("Terrain cannot be kept on the disk: %s" % e, flush=True)
         self._tiles = OrderedDict()  # key -> _TileData, most-recently-used last
         # Two different things that used to share one set. Land the store
         # says it has no tile for, in either set, will not grow one, and

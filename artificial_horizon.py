@@ -99,6 +99,10 @@ class ArtificialHorizon(QWidget):
             "font-size: 9px; border: 1px solid white; padding: 1px 2px; }"
             "QComboBox QAbstractItemView { background-color: #0f0f0f; color: white; }"
         )
+        if MACOS:
+            # There the opened list is no wider than the box, and its tick
+            # marks left no room for 3S, 4S and 6S.
+            self.cell_selector.view().setMinimumWidth(80)
         self.cell_selector.currentTextChanged.connect(self._on_cell_count_changed)
         self._position_battery_widgets()
 

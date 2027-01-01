@@ -54,7 +54,12 @@ def data_dir() -> Path:
         path = root / "MavGCS"
     else:
         path = Path(__file__).resolve().parent
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        # Not a reason not to start: everything kept there does without it
+        # when it cannot be written.
+        print("No folder for the data: %s" % e, flush=True)
     return path
 
 

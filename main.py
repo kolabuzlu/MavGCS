@@ -1847,6 +1847,7 @@ class FlightSummaryDialog(QDialog):
         path, _ = QFileDialog.getSaveFileName(
             self, f"Save flight track as {ext.lstrip('.').upper()}",
             suggested, label)
+        come_back(self)
         if not path:
             return
         if not path.lower().endswith(ext):
@@ -1877,6 +1878,14 @@ class FlightSummaryDialog(QDialog):
         box.exec()
         if box.clickedButton() is open_btn:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(written.parent)))
+
+
+def come_back(window):
+    """macOS only: in front again after the system's own save window. There
+    the main window came to the front instead, and hid the one it was for."""
+    if MACOS:
+        window.raise_()
+        window.activateWindow()
 
 
 class NumberBox(QDoubleSpinBox):
@@ -1989,6 +1998,19 @@ class NumberBox(QDoubleSpinBox):
         return super().valueFromText(text)
 
 
+class AskedNumber(NumberBox):
+    """The box of ask_number, emptied as Qt's own one is: Enter brings the
+    number back, and only the next Enter takes it."""
+
+    def keyPressEvent(self, event):
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and not self.hasAcceptableInput() and not self.outside()):
+            self.setValue(self.value())
+            self.editingFinished.emit()
+            return
+        super().keyPressEvent(event)
+
+
 def ask_number(parent, title, label, value, minValue, maxValue, decimals,
                tenths=False):
     """QInputDialog.getDouble, with a NumberBox in it: (number, accepted).
@@ -2003,7 +2025,7 @@ def ask_number(parent, title, label, value, minValue, maxValue, decimals,
     layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinAndMaxSize)
     text = QLabel(label)
     text.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-    box = NumberBox()
+    box = AskedNumber()
     box.setDecimals(decimals)
     box.setRange(minValue, maxValue)
     box.setValue(value)
@@ -2027,6 +2049,8 @@ def ask_number(parent, title, label, value, minValue, maxValue, decimals,
         limits.setVisible(box.outside())
 
     box.lineEdit().textChanged.connect(typed)
+    # A number brought back into an emptied box does not count as typed.
+    box.editingFinished.connect(lambda: typed(""))
     for widget in (text, box, limits, buttons):
         layout.addWidget(widget)
     box.setFocus()
@@ -2542,9 +2566,16 @@ class ParametersDialog(QDialog):
     def _save(self):
         if not self._params:
             return
+        name = "parameters.param"
+        if MACOS:
+            # A Mac program starts in "/", where nothing can be saved.
+            name = str(Path(QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.DocumentsLocation)
+                or Path.home()) / name)
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save parameters", "parameters.param",
+            self, "Save parameters", name,
             "Parameter file (*.param);;All files (*)")
+        come_back(self)
         if not path:
             return
         try:
@@ -4204,6 +4235,10 @@ class ConnectionPanel(QGroupBox):
         self.baud_combo = QComboBox()
         self.baud_combo.addItems(self.BAUD_RATES)
         self.baud_combo.setCurrentText("57600")
+        if MACOS:
+            # There the opened list is no wider than the box: "115200" was
+            # cut to "11520". The box itself stays as it is.
+            self.baud_combo.view().setMinimumWidth(110)
         self.field2_stack.addWidget(self.port_edit)   # index 0
         self.field2_stack.addWidget(self.baud_combo)  # index 1
 
@@ -6712,6 +6747,10 @@ class MainWindow(QMainWindow):
         the user clicks Connect (see 'no auto-connect' above)."""
         if self.link is None:
             self.command_label.setText("Not connected - click Connect first")
+            return None
+        if not self.link.heard():
+            # Nobody to send it to: see MavlinkLink._run_link.
+            self.command_label.setText("Not connected - no aircraft heard yet")
             return None
         return self.link
 

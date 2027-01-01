@@ -332,6 +332,9 @@ class Aircraft:
     types = [None, "WAYPOINT", "WAYPOINT", "LAND"]
     went = []
 
+    def heard(self):
+        return True
+
     def mission_item_type(self, seq):
         return self.types[seq]
 

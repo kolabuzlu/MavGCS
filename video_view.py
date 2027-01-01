@@ -532,6 +532,9 @@ class FloatingVideo(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("floatingVideo")
+        # Without this Qt does not paint the background below: with no picture
+        # the panel could not be seen, and took the clicks for the map.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         # Child, frameless, and painted rather than transparent: video
         # under a translucent panel is unreadable and the map under video
         # is worse.

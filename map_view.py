@@ -16,7 +16,7 @@ import json
 import os
 
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWebEngineCore import QWebEngineProfile
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtCore import QUrl, QObject, Qt, Signal, Slot
 
@@ -496,6 +496,9 @@ LEAFLET_HTML = """
     box-shadow: 0 0 0 6px rgba(255,255,255,0.55) !important;
   }
   .wp-holding, .wp-holding .leaflet-interactive { cursor: grabbing !important; }
+  /* A shape with a tooltip takes the focus when it is clicked, and was given
+     the browser's thick orange box around all of it. */
+  path.leaflet-interactive:focus { outline: none; }
   .waypoint-icon .wp-agl-label {
     position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%);
     white-space: nowrap; font-family: sans-serif; font-size: 9px;
@@ -1648,8 +1651,17 @@ function retryFailedTiles() {
     tilesFailed = false;   // set again by tileerror if they fail once more
     [googleHybrid, osmStreets, esriWorldImagery, esriHybridImagery,
      esriHybridLabels, openTopo].forEach(function (l) {
-        // redraw() on a layer that isn't currently displayed is a no-op.
-        try { l.redraw(); } catch (e) {}
+        // Only the tiles that failed, each where it stands. redraw() took
+        // the whole map off the screen for it, and while one tile went on
+        // failing, it went dark every fifteen seconds. A layer that isn't
+        // displayed has no tiles, and one of another zoom is on its way out.
+        for (var key in l._tiles) {
+            var tile = l._tiles[key];
+            if (tile.coords.z === l._tileZoom
+                && tile.el.getAttribute('src') === TILE_ERROR_IMG) {
+                tile.el.src = l.getTileUrl(l._wrapCoords(tile.coords));
+            }
+        }
     });
 }
 
@@ -4624,6 +4636,10 @@ class MapView(QWebEngineView):
             trail_max = 8000
         trail_max = max(2, min(trail_max, 100000))
         html = html.replace("%%TRAIL_MAX%%", str(trail_max))
+        # Reload in the map's right-click menu built the page again, empty:
+        # the mission, home, the trail and the fence were gone from it, all
+        # of them still there for the aircraft. The rest of the menu stays.
+        self.pageAction(QWebEnginePage.WebAction.Reload).setVisible(False)
         # Held until the page can run them - see _run_js. Connected before
         # setHtml, because the load this starts is the one being waited on.
         self._page_ready = False

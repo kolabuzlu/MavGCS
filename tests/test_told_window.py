@@ -621,6 +621,9 @@ note("not connected: nothing to say", clear(connected=False) == ("", True))
 
 
 class Cleared:
+    def heard(self):
+        return True
+
     def clear_mission(self):
         pass
 

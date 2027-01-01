@@ -288,6 +288,9 @@ gone = []
 
 
 class Goto:
+    def heard(self):
+        return True
+
     def fly_to(self, *a):
         gone.append(a)
 

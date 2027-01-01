@@ -757,7 +757,10 @@ class MavlinkLink(QThread):
         self._tf_wanted = None
         self._tf_retry_next = 0.0
         self._tf_retry_until = 0.0
+        # The connection orders go out on. None until an aircraft was heard:
+        # see _run_link, which has it in _unheard until then.
         self.master = None
+        self._unheard = None
         # mav.xxx_send() ends up doing a single socket write, but it's
         # called both from this thread's heartbeat loop and from the GUI
         # thread (fly_to, send_arm) - a lock keeps those from interleaving.
@@ -1079,6 +1082,7 @@ class MavlinkLink(QThread):
         self._param_index = {}       # index -> name, to spot the gaps
         self._param_total = None     # what the vehicle says there are
         self._param_quiet_at = None  # when to chase what is missing
+        self._param_chasing = False  # asked for one by one, not as a list
         self._param_rounds = 0       # how many times we have chased
         self._param_active = False
         self._param_seen = 0
@@ -1124,7 +1128,8 @@ class MavlinkLink(QThread):
             # Every link this thread opened, not only the one in use - and
             # each just once, since the one in use is in the list as well.
             closed = set()
-            for conn in [master] + [link.conn for link in self._links]:
+            for conn in [master, self._unheard] + [
+                    link.conn for link in self._links]:
                 if conn is None or id(conn) in closed:
                     continue
                 closed.add(id(conn))
@@ -1150,12 +1155,18 @@ class MavlinkLink(QThread):
             # is inside a socket connect and cannot see _running.
             self._connecting = True
             try:
-                self.master = _open_mavlink_connection(self.connection_string)
+                # Not self.master yet. Everything that sends goes by that,
+                # and with no aircraft heard there is none to send to: an
+                # order pressed now went to every one on the link, and ARM
+                # and TAKEOFF were obeyed with nothing connected here. So it
+                # is refused, RTL too (the user's decision, 2027-01-01).
+                conn = self._unheard = _open_mavlink_connection(
+                    self.connection_string)
             finally:
                 self._connecting = False
             # A TCP link closed from the far end must fail rather than go
             # quiet - see _fail_on_eof. Nothing changes for any other kind.
-            self._fail_on_eof(self.master)
+            self._fail_on_eof(conn)
 
             # Announce ourselves BEFORE the first read. On an outgoing UDP
             # connection ("udpout:") pymavlink never binds the socket, and
@@ -1168,7 +1179,7 @@ class MavlinkLink(QThread):
             # once they've heard from us (see the heartbeat loop below).
             try:
                 with self._send_lock:
-                    self.master.mav.heartbeat_send(
+                    conn.mav.heartbeat_send(
                         mavutil.mavlink.MAV_TYPE_GCS,
                         mavutil.mavlink.MAV_AUTOPILOT_INVALID,
                         0, 0, 0,
@@ -1187,22 +1198,22 @@ class MavlinkLink(QThread):
             deadline = time.time() + 30
             while self._running and time.time() < deadline:
                 try:
-                    hb = self.master.recv_match(
+                    hb = conn.recv_match(
                         type="HEARTBEAT", blocking=True, timeout=1)
                 except OSError as e:
                     # As in the loop below: a bridge that is not listening
                     # yet, which is what this is waiting for.
                     if not (getattr(e, "winerror", None) == 10054
-                            and isinstance(self.master, mavutil.mavudp)):
+                            and isinstance(conn, mavutil.mavudp)):
                         raise
                     hb = None
                     time.sleep(0.5)
-                if hb is None and not getattr(self.master, "udp_server", True):
+                if hb is None and not getattr(conn, "udp_server", True):
                     # On an outgoing UDP link nothing comes before the bridge
                     # has heard from us, and the heartbeat before this one
                     # may have gone to nobody. Only Windows says so.
                     with self._send_lock:
-                        self.master.mav.heartbeat_send(
+                        conn.mav.heartbeat_send(
                             mavutil.mavlink.MAV_TYPE_GCS,
                             mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
                     continue
@@ -1230,8 +1241,9 @@ class MavlinkLink(QThread):
             # from the heartbeat we just got, since the HEARTBEAT filter
             # below and every command_long_send() call rely on them being
             # the real autopilot's ids, not the (0, 0) default.
-            self.master.target_system = hb.get_srcSystem()
-            self.master.target_component = hb.get_srcComponent()
+            conn.target_system = hb.get_srcSystem()
+            conn.target_component = hb.get_srcComponent()
+            self.master, self._unheard = conn, None
             self._vehicle_heard = True
             self._vehicle_hb_at = self._heard_at = time.time()
             self._heard_mono = time.monotonic()
@@ -3125,6 +3137,10 @@ class MavlinkLink(QThread):
     # ------------------------------------------------------------------
     # Terrain Upload. The work is terrain_upload.TerrainUpload's; this is
     # where it meets the link.
+
+    def heard(self):
+        """Whether an aircraft was heard on it at all. Stays so."""
+        return self._vehicle_heard
 
     def terrain_upload_blocker(self):
         """Why a terrain upload cannot start now, or None. GUI thread."""
@@ -5764,6 +5780,7 @@ class MavlinkLink(QThread):
         self._param_total = None
         self._param_rounds = 0
         self._param_seen = 0
+        self._param_chasing = False
         self._param_list_requests = 1       # the one about to be sent
         self._param_active = True
 
@@ -6099,8 +6116,14 @@ class MavlinkLink(QThread):
         total = int(getattr(msg, "param_count", 0))
         if total > 0:
             self._param_total = total
-        # Still arriving, so push the quiet deadline out again.
-        self._param_quiet_at = time.time() + self.PARAM_QUIET_S
+        # Still arriving, so push the quiet deadline out again. Not for one of
+        # the aircraft's own: on the ground it sends its air pressure every
+        # 12 s by itself, and the gaps were never asked for. And while they
+        # are, on the short cycle, as _param_stream_quiet has it.
+        if idx != 65535:
+            self._param_quiet_at = time.time() + (
+                self.PARAM_CHASE_QUIET_S if self._param_chasing
+                else self.PARAM_QUIET_S)
         self.param_progress.emit(len(self._params),
                                  self._param_total or 0, False)
         # A complete list is complete now, not twelve seconds from now.
@@ -6204,6 +6227,7 @@ class MavlinkLink(QThread):
             pass
         # Chasing runs on a short cycle; waiting on the vehicle's own
         # streaming runs on the long one.
+        self._param_chasing = chasing
         self._param_quiet_at = time.time() + (
             self.PARAM_CHASE_QUIET_S if chasing else self.PARAM_QUIET_S)
 
