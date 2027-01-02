@@ -650,7 +650,7 @@ class BatteryWindow(ConditionsWindow):
         self.way_tiles.show(
             ("Left now", "--" if r.left is None else "%.0f %%" % r.left),
             ("To spare", in_words(max(0.0, r.within)))
-            if r.within is not None and r.going < 0.0 and not r.near else
+            if r.within is not None and r.coming and not r.near else
             (within, "--" if r.within is None else "now"
              if r.word in ("Turn back", "Land", "Not enough")
              else in_words(r.within)),
@@ -719,7 +719,11 @@ class BatteryWindow(ConditionsWindow):
         if r.circling <= 0.0:
             return told
         circling = in_words(r.circling)
-        if r.going < 0.0:
+        if r.going < 0.0 and not r.coming:
+            return told + ("<br><b>%s</b>, counted as if it circled here: it "
+                           "comes nearer to home, but is not on its way "
+                           "there." % circling)
+        if r.coming:
             return told + ("<br>It is on its way home. It could still circle "
                            "for %s before that." % circling)
         if r.going > 0.0:

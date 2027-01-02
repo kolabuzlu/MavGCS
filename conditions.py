@@ -423,6 +423,7 @@ class Watch:
     # As the gauge on the map has counted from the start: half of the way
     # home once more is to be left, and a change is shown when it has stood.
     MARGIN = 0.5
+    DETOUR = 1.25               # longer than straight home, it is no way home
     WORSE_S, BETTER_S = 1.0, 5.0
     HARDLY = 2.0                # %, to be enough again after it was not
     LEVEL_S, LEVEL_LEAST_S = 30.0, 20.0     # of level flight, for its current
@@ -881,6 +882,39 @@ class Watch:
             return 0.0
         return (is_ - was) / (now - then)
 
+    def _homeward(self):
+        """Whether it is on its way home while it comes nearer. To a waypoint
+        it also does that where it only flies past home, and goes on."""
+        facts = self.facts
+        mode, far = facts.get("mode"), facts["dist"]
+        if mode == "AUTO":
+            if not facts["points"] or facts["kind"] != "plane" or any(
+                    number >= facts["seq"]
+                    for number in facts.get("jumps", ())):
+                return False
+            m = SimpleNamespace(kind="plane", word="", why="", end="RTL",
+                                stays=[])
+            route, home = self._route(m), facts["home"]
+            if m.word == "Flown":
+                return True
+            if (route is None or m.end == "LOITER"
+                    or any(s[0] != "LOITER_TO_ALT" for s in m.stays)
+                    or home is None or leg(route[-1], home)[0] > self.HOME_M):
+                return False
+            rest = along(route, 1.0, None, None)[0]
+        elif mode == "GUIDED":
+            target, home = facts.get("target"), facts["home_bearing"]
+            if target is None or home is None or far is None:
+                return False
+            bearing, metres = target
+            rest = metres + math.sqrt(max(0.0, (
+                far * far + metres * metres - 2.0 * far * metres
+                * math.cos(math.radians(bearing - home)))))
+        else:
+            return True
+        return far is not None and rest <= (self.DETOUR * far
+                                            + 2.0 * self.HOME_M)
+
     def _at_home(self):
         """Whether it is to be told to land, not to turn back: it is there,
         or circles around it as it does after RTL. Once so, a circle beside
@@ -973,7 +1007,7 @@ class Watch:
         r = SimpleNamespace(
             state=NONE, word="Not known", why="", flying=False, left=None,
             within=None, circling=None, away=None, need=None, there=None,
-            home_s=None, going=0.0, speed=None, near=False,
+            home_s=None, going=0.0, coming=False, speed=None, near=False,
             reserve=self.reserve, needs=None, have=None, long=False,
             rough="")
         if facts is None:
@@ -1015,6 +1049,7 @@ class Watch:
         if of == "now":
             r.rough = self._leaning() or "short"
         r.going = self._going()
+        r.coming = r.going < 0.0 and self._homeward()
         r.near = self._at_home()
         if facts["near"] or r.near and not facts["too_windy"] and (
                 facts["need"] is None or not facts["home_speed"]):
@@ -1063,12 +1098,12 @@ class Watch:
             r.state, r.word = BAD, "Land" if r.near else "Not enough"
         elif self._turn:
             r.state = CARE
-            r.word = ("Land" if r.near else "Turn back" if r.going >= 0.0
+            r.word = ("Land" if r.near else "Turn back" if not r.coming
                       else "Little to spare" if r.long
                       and r.there >= r.reserve else "Under reserve")
         # With the current of a climb the time is told far too short: no
         # early notice from that. "Turn back" itself does not wait.
-        elif r.going >= 0.0 and r.rough != "climbing" and r.within < (
+        elif not r.coming and r.rough != "climbing" and r.within < (
                 self.SOON_S if was <= GOOD else self.NOT_SOON_S):
             r.state = CARE
             r.word = "Land soon" if r.near else "Turn back soon"
@@ -1403,7 +1438,7 @@ class Watch:
             said = r.why
         elif said is None:
             said = ("Land within %s." if r.near else "On its way home, with "
-                    "%s to spare." if r.going < 0.0 else
+                    "%s to spare." if r.coming else
                     "Turn back within %s.") % in_words(r.within)
         return r.state, r.word, "Battery %.0f %%. %s" % (r.left, said)
 
@@ -1448,7 +1483,7 @@ class Watch:
               and r.there > 0.0):
             # Not empty, but under the plane's own limit.
             found.append(("turn", "Battery. Turn back now.")
-                         if r.going >= 0.0 else
+                         if not r.coming else
                          ("home", "Battery. The plane will reach its own "
                           "limit before it is home."))
         elif r.state == BAD:
@@ -1559,7 +1594,9 @@ class Watch:
                         "from home, within " + in_words(r.away)))
                 lines.append("it is %s now" % (
                     "flying away from home" if r.going > 0 else
-                    "flying towards home" if r.going < 0 else
+                    "flying towards home" if r.coming else
+                    "coming nearer to home, but not on its way there"
+                    if r.going < 0 else
                     "staying at this distance"))
                 lines.append("counted with %.1f A: %s" % (
                     self.flow()[0], self.FLOWS[self.flow()[1]].replace(

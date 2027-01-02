@@ -743,6 +743,42 @@ def around(centre, radius, speed, home, amps=10.0, used=1680.0, start=0.0,
     return watch, now, told
 
 
+# Coming nearer is not being on its way home (third deep test, 2027-01-02,
+# no. 11): in AUTO a leg that only passed home was called "On its way home",
+# in green, and "Turn back now" came up to three minutes late.
+PAST = [(HOME[0] + 0.0045, HOME[1] + 0.02, "WAYPOINT", 1),
+        (HOME[0] + 0.05, HOME[1] + 0.04, "WAYPOINT", 2)]
+BACK = [(HOME[0] - 0.002, HOME[1] + 0.001, "WAYPOINT", 1)]
+
+
+def nearer(mode, used=2300.0, away=-15.0, **told):
+    w_ = watching(facts(used=used, mode=mode, **told), away=away)
+    return w_.battery(1000.0).word, w_.battery_line(1000.0)[2]
+
+
+for name, mode, told, home_ in (
+        ("RTL", "RTL", dict(points=PAST), True),
+        ("no mode known: as before", None, dict(points=PAST), True),
+        ("AUTO past home and on", "AUTO", dict(points=PAST), False),
+        ("AUTO, the last leg ends at home", "AUTO", dict(points=BACK), True),
+        ("AUTO, its mission is over", "AUTO", dict(
+            points=PAST, seq=2, over=True), True),
+        ("AUTO, and then it stays and circles", "AUTO", dict(
+            points=[BACK[0][:2] + ("LOITER", 1)]), False),
+        ("AUTO, and a jump back to the start", "AUTO", dict(
+            points=BACK, jumps=[2]), False),
+        ("AUTO with a mission that is not known", "AUTO", dict(
+            points=[]), False),
+        ("GUIDED to a place at home", "GUIDED", dict(
+            points=[], target=(0.0, 3100.0)), True),
+        ("GUIDED past home", "GUIDED", dict(
+            points=[], target=(20.0, 7000.0)), False)):
+    word, line_ = nearer(mode, **told)
+    note("coming nearer, %s: %s" % (name, "on its way home" if home_
+                                    else "told when to turn back"),
+         ("On its way home" in line_) == home_
+         and (home_ or "urn back" in line_), (word, line_))
+
 for radius in (60.0, 150.0, 320.0):
     w_, now_, _ = around(HOME, radius, 22.0, HOME, used=3300.0)
     line = w_.battery_line(now_)

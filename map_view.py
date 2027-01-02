@@ -1112,6 +1112,12 @@ function setVehicleLacksTerrain(on) {
 // which no terrain data is wrong by on a field, nor any tree or roof high.
 var LAND_TOO_HIGH_M = 50;
 
+// And it is meant to reach the ground: 0 m above it was drawn in red, on
+// every landing above the terrain. Only this far under it is it in a hill;
+// less is what home and the terrain data differ by. As in Python
+// (WaypointTerrainWorker), which judges the leg into it.
+var LAND_UNDER_M = 10;
+
 function wpLandsTooHigh(m) {
     return m._wpCmd === 'LAND' && m._clearance !== null
         && m._clearance !== undefined && m._clearance > LAND_TOO_HIGH_M;
@@ -1209,6 +1215,9 @@ function setWaypointKind(id, cmd, alt) {
         m._wpCmd = cmd;
         m._wpAlt = alt;
         refreshWpIcon(m);
+        // Left open over Start Mission, its window still had the old type,
+        // and Apply in it took the loiter out of the mission again.
+        if (m.isPopupOpen && m.isPopupOpen()) { m.closePopup(); }
     }
 }
 
@@ -1301,7 +1310,9 @@ function setWaypointClearances(pairs) {
         if (Object.prototype.hasOwnProperty.call(byId, m._wpId)
                 && !underTheHand(m)) {
             m._clearance = byId[m._wpId];
-            m._belowTerrain = m._clearance <= 0;
+            m._belowTerrain = m._clearance <= (
+                m._wpCmd === 'LAND' || m._wpCmd === 'VTOL_LAND'
+                    ? -LAND_UNDER_M : 0);
         } else {
             // Not judged this time round - no home altitude, or no
             // terrain tile. Forget rather than keep: a stale figure is
@@ -1920,6 +1931,15 @@ function setHome(lat, lon) {
     homeMarker.bindTooltip('Home ' + lat.toFixed(6) + ', ' + lon.toFixed(6) +
                            ' - drag to move it',
                            {direction: 'top', offset: [0, -14]});
+}
+
+// While it is in the hand the map stands still, as for a waypoint: following
+// on took home away from under the mouse, by as far as the aircraft flew.
+// Leaflet itself says what is held: nothing is left over if it is removed.
+function homeHeld() {
+    var drag = homeMarker && homeMarker.dragging;
+    return !!(drag && drag._draggable
+              && L.Draggable._dragging === drag._draggable);
 }
 
 // The vehicle refused it, or the pilot changed their mind at the prompt.
@@ -2571,7 +2591,7 @@ function _animateMarker(now) {
             }
         }
 
-        if (followDrone && haveCentered && !wpHeld) {
+        if (followDrone && haveCentered && !wpHeld && !homeHeld()) {
             // Skip sub-pixel pans. panTo() repositions the whole tile layer
             // and every marker on the map, and its cost scales with the
             // viewport - which got much bigger once the app started opening
@@ -2987,6 +3007,8 @@ var READ_FENCE_LABELS = {
     unknown: 'GEOFENCE - no answer whether it is ON',
     reported: 'GEOFENCE - the aircraft says a fence is ON (FENCE_ENABLE is 0)',
     waiting: 'SENDING - waiting for the aircraft',
+    gone: 'GEOFENCE NOT ON THE AIRCRAFT - it says that it has none',
+    changed: 'GEOFENCE MAY BE ANOTHER ONE NOW - press Read to see it',
 };
 
 function setReadFenceState(state) {
@@ -3290,6 +3312,12 @@ function redrawRouteOf(m) {
     }
     if (line) { line.setLatLngs(places); }
 }
+
+// Ctrl and the wheel over the map zoom the map. Over a panel they enlarged
+// the whole page, and the fence's buttons slid out of sight.
+document.addEventListener('wheel', function (e) {
+    if (e.ctrlKey) { e.preventDefault(); }
+}, {passive: false});
 
 document.addEventListener('mousemove', dragWaypoint, true);
 document.addEventListener('mouseup', dropWaypoint, true);
@@ -4160,14 +4188,21 @@ function drawAglProfile() {
     // the smallest gap anywhere ahead - measured against the path the
     // aircraft is on, not against its present altitude held level, so a
     // descent towards rising ground reads as the problem it is.
-    var worst = null, worstGap = null, unknownAhead = false;
+    //
+    // Ahead of where it is by now, not of where the ground was read: that
+    // waits while a terrain tile is downloaded, minutes on a slow link. Far
+    // past the usual - it is read again every 5 s - the far end of the way
+    // ahead is not known.
+    var worst = null, worstGap = null;
+    var unknownAhead = Math.abs(apMoved) > apAhead * 0.1;
     for (i = 0; i < n; i++) {
+        var on = distOf(i) - apMoved;
         if (rel[i] === null) {
-            if (distOf(i) >= 0) { unknownAhead = true; }
+            if (on >= 0) { unknownAhead = true; }
             continue;
         }
-        if (distOf(i) >= 0) {
-            var gap = apSlope * distOf(i) - rel[i];
+        if (on >= 0) {
+            var gap = apSlope * on - rel[i];
             if (worstGap === null || gap < worstGap) { worstGap = gap; worst = i; }
         }
     }
@@ -4177,7 +4212,8 @@ function drawAglProfile() {
     var here = Math.max(0, Math.min(n - 1,
                                     (apMoved + apBehind) / span * (n - 1)));
     var i0 = Math.floor(here), i1 = Math.min(n - 1, i0 + 1);
-    var under = rel[i0] === null ? rel[i1] : rel[i1] === null ? rel[i0]
+    var under = (apMoved > apAhead || apMoved < -apBehind) ? null
+        : rel[i0] === null ? rel[i1] : rel[i1] === null ? rel[i0]
         : rel[i0] + (rel[i1] - rel[i0]) * (here - i0);
     aglEl.textContent = (under === null) ? '--' : Math.round(-under) + ' m';
     var aheadEl = document.getElementById('ap-ahead');
@@ -4645,9 +4681,18 @@ class MapView(QWebEngineView):
         self._page_ready = False
         self._pending_js = []
         self.loadFinished.connect(self._on_load_finished)
+        self.page().navigationRequested.connect(self._stay_on_the_map)
 
         # base URL lets the relative CDN references resolve sanely
         self.setHtml(html, QUrl("https://localhost/"))
+
+    @staticmethod
+    def _stay_on_the_map(request):
+        """No other page in place of the map. A click on "Leaflet" in its
+        corner opened that website here, and the aircraft, the mission and
+        the fence were gone. The map itself comes from setHtml, as data:."""
+        if request.url().scheme() != "data":
+            request.reject()
 
     # A page that never loads is a broken application, not a queue to
     # manage, so this only has to stop an unbounded list. Position arrives
@@ -5025,7 +5070,7 @@ class MapView(QWebEngineView):
         mission route. An empty list clears them, which is also what
         arrives when nothing is known.
         """
-        data = [[int(a), int(b), round(float(m), 1)] for a, b, m in legs]
+        data = [[int(a), int(b), round(float(m), 1)] for a, b, m, *_ in legs]
         self._run_js("setLegClearances(%s);" % json.dumps(data))
 
     def set_waypoint_clearances(self, pairs):

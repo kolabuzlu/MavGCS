@@ -267,6 +267,13 @@ helper = stand(volts=15.7)
 helper.watch.set_fill(75)
 is_("typed, and enough", row("Battery", helper), GOOD, "Enough",
     "75 %, 15.7 V. Enough for the mission and the way home.")
+# A landing far from home has no way home after it, and none was counted
+# (third deep test, 2027-01-02, no. 19).
+got = row("Battery", stand(points=ROUTE[:-1] + [
+    ROUTE[-1][:2] + ("LAND", 9)]))
+note("that lands somewhere: enough for its landing, not for a way home",
+     "the mission and its landing." in got.text
+     and "way home" not in got.text, got)
 is_("the plane calls it low", row("Battery", stand(called=2)), CARE,
     "Battery low", "The plane itself calls its battery low.")
 helper = stand()
@@ -368,6 +375,23 @@ is_("sent, and not confirmed", row("Mission", unconfirmed=True, changed=2),
 is_("of the link before", row("Mission", other_link=True), CARE, "Not sure",
     "It was sent before the last Disconnect. Read on the map shows what this "
     "plane has.")
+# What the aircraft says of it (third deep test, 2027-01-02, no. 3): another
+# ground station had cleared it, and it was "On the plane".
+is_("the plane says that it has as many", row("Mission", aboard=9, items=9),
+    GOOD, "On the plane",
+    "9 waypoints, 8.0 km. Lowest 64 m above the ground. Ends with RTL.")
+is_("it does not say: as before", row("Mission", aboard=None, items=9), GOOD,
+    "On the plane",
+    "9 waypoints, 8.0 km. Lowest 64 m above the ground. Ends with RTL.")
+is_("it says that it has none", row("Mission", aboard=0, items=9), CARE,
+    "Not on the plane", "The plane says that it has no mission. Update on "
+    "the map sends this one again.")
+is_("it says another number", row("Mission", aboard=4, items=9), CARE,
+    "Not sure", "The plane says that its mission has 4 items, and this one "
+    "has 9. Read on the map shows what the plane has.")
+is_("one drawn, and none aboard", row("Mission", drawn=1, aboard=0, items=9),
+    CARE, "Not on the plane", "1 waypoint is drawn and not sent. Start "
+    "Mission sends it.")
 is_("outside the fence", row("Mission", outside=2), CARE,
     "Outside the fence", "2 of 9 waypoints lie outside the geofence.")
 is_("only its way", row("Mission", legs_outside=1), CARE,
@@ -391,6 +415,10 @@ is_("not all of the mission", row("Geofence", outside=1), GOOD, "On",
 is_("off: that is no reason to worry", row("Geofence", fence="off",
                                            fence_known=False), NONE,
     "Switched off", "No geofence holds the plane back.")
+is_("gone: deleted on the plane", row("Geofence", fence="gone",
+                                      fence_known=False), CARE,
+    "Not on the plane", "The plane says that it has no geofence. Draw it "
+    "again, and press Done.")
 is_("the plane outside", row("Geofence", in_fence=False), BAD, "On",
     "The plane stands outside of it.")
 is_("breached", row("Geofence", stand(health=ALL), in_fence=True), GOOD, "On",

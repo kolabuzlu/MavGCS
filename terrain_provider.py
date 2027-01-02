@@ -920,7 +920,8 @@ class WaypointTerrainWorker(QThread):
     # for every leg between consecutive points of a route (see check's
     # ends). Negative means inside the
     # hill. Anything with no terrain data is simply absent - which is not
-    # the same as a clearance of zero and must not be shown as one.
+    # the same as a clearance of zero and must not be shown as one. A leg
+    # whose ground is known only in part carries a fourth item, True.
     result_ready = Signal(list, list)
 
     # A waypoint exactly at terrain height is already wrong, so the test
@@ -928,6 +929,12 @@ class WaypointTerrainWorker(QThread):
     # buffer, because the number a pilot can reason about is the one they
     # typed, not that number plus a margin somebody chose for them.
     CLEARANCE_M = 0.0
+
+    # But a landing is meant to reach the ground, and was red at the 0 m the
+    # map itself puts in. It is in a hill when the ground is this much higher
+    # than where it lands; less is what home and the terrain data differ by.
+    # The map has the same number (LAND_UNDER_M), for the point itself.
+    LAND_UNDER_M = 10.0
 
     POLL_INTERVAL_S = 0.25
 
@@ -950,6 +957,7 @@ class WaypointTerrainWorker(QThread):
     # arithmetic - and once it does expire the ground appears on its own.
     RETRY_INTERVAL_S = 5.0
     _request = None
+    _leg_gap = False            # part of the leg last judged is not known
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -967,8 +975,8 @@ class WaypointTerrainWorker(QThread):
         """Thread-safe; call from the GUI thread whenever anything moves.
 
         waypoints is [(id, lat, lon, alt_m, frame)], where frame is one of
-        WAYPOINT_FRAMES. Points whose altitude is not yet decided should
-        simply be left out.
+        WAYPOINT_FRAMES, and a sixth item, True, for a landing. Points whose
+        altitude is not yet decided should simply be left out.
 
         ends: ids of points that finish a route. A leg is judged from each
         point to the next, but never from one of these. The list can hold
@@ -985,7 +993,8 @@ class WaypointTerrainWorker(QThread):
 
     @staticmethod
     def _normalise(wp):
-        """(id, lat, lon, alt, frame), whether or not a frame was given.
+        """(id, lat, lon, alt, frame), whether or not a frame was given,
+        and True after it for a landing.
 
         A four-field point is relative to home, which is what every point
         was before the frame could be chosen - so a caller that does not
@@ -995,7 +1004,8 @@ class WaypointTerrainWorker(QThread):
         frame = str(wp[4]).upper() if len(wp) >= 5 and wp[4] else "RELATIVE"
         if frame not in WAYPOINT_FRAMES:
             frame = "RELATIVE"
-        return (int(wp_id), float(lat), float(lon), float(alt), frame)
+        return (int(wp_id), float(lat), float(lon), float(alt), frame) + (
+            (True,) if len(wp) >= 6 and wp[5] else ())
 
     def _amsl(self, home_alt, lat, lon, alt, frame):
         """The waypoint's height above sea level, or None.
@@ -1065,7 +1075,7 @@ class WaypointTerrainWorker(QThread):
         """One pass over a request: judge every point, then every leg."""
         home_alt, points, ends = req
         clearances = []
-        for wp_id, lat, lon, alt, frame in points:
+        for wp_id, lat, lon, alt, frame, *_lands in points:
             if not self._running:
                 break
             # None where the answer cannot be had - no home position
@@ -1079,13 +1089,15 @@ class WaypointTerrainWorker(QThread):
 
         pairs = [(a, b) for a, b in zip(points, points[1:])
                  if a[0] not in ends]
-        legs = []
+        legs, partly = [], False
         for a, b in pairs:
             if not self._running:
                 break
             worst = self._leg_clearance(home_alt, a, b)
             if worst is not None:
-                legs.append((int(a[0]), int(b[0]), worst))
+                legs.append((int(a[0]), int(b[0]), worst)
+                            + ((True,) if self._leg_gap else ()))
+                partly = partly or self._leg_gap
 
         if self._running:
             # An answer is only final when it covered everything
@@ -1101,7 +1113,7 @@ class WaypointTerrainWorker(QThread):
             # position, and asking again for ever over ground it never
             # looked up would chase an answer it already has.
             complete = (len(clearances) == len(points)
-                        and len(legs) == len(pairs))
+                        and len(legs) == len(pairs) and not partly)
             self._last_done = req
             self._retry_at = (
                 None if complete or not self._provider.retry_pending()
@@ -1127,10 +1139,12 @@ class WaypointTerrainWorker(QThread):
 
         None when no part of the leg has terrain data. A leg only
         partially covered is judged on the part that is: half an answer
-        about real ground beats none.
+        about real ground beats none. _leg_gap then says that it is half.
         """
-        _ida, lat1, lon1, alt1, frame1 = a
-        _idb, lat2, lon2, alt2, frame2 = b
+        self._leg_gap = False
+        _ida, lat1, lon1, alt1, frame1 = a[:5]
+        _idb, lat2, lon2, alt2, frame2 = b[:5]
+        lands = len(b) > 5
         length = self._haversine_m(lat1, lon1, lat2, lon2)
         if length < 1.0:
             return None
@@ -1148,6 +1162,8 @@ class WaypointTerrainWorker(QThread):
         # uploads just the same - which is why choosing the frame checks
         # whether it has any and says so.
         if frame1 == "TERRAIN" and frame2 == "TERRAIN":
+            if lands and alt2 > -self.LAND_UNDER_M:
+                return float(alt1)
             return float(min(alt1, alt2))
         # Mixed, or neither: brought onto sea level at each end and walked.
         # Where one end is a terrain waypoint that straight line sits below
@@ -1172,9 +1188,16 @@ class WaypointTerrainWorker(QThread):
                 lon -= math.copysign(360.0, lon)
             ground = self._provider.elevation(lat, lon)
             if ground is None:
+                self._leg_gap = True
                 continue
             flown = amsl1 + (amsl2 - amsl1) * f
             margin = flown - ground
+            if (lands and i and margin <= 0.0
+                    and ground < amsl2 + self.LAND_UNDER_M
+                    and flown > amsl2 - 0.01):
+                # Where it comes down, not a hill. Climbing to a landing it
+                # is under it until the end, and what it meets is a hill.
+                continue
             if worst is None or margin < worst:
                 worst = margin
         return None if worst is None else float(worst)

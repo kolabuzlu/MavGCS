@@ -124,7 +124,8 @@ ABOUT_NOTHING_SENT = (
     "No terrain data there - using", "That waypoint is not on the aircraft",
     "ACT does not go to ", "Waypoint set to ", "Waypoint altitude set to ",
     "Waypoint \0 moved", "Map cleared - ", "Mission altitudes are ",
-    "The aircraft will circle waypoint ", "That waypoint was set to Land")
+    "The aircraft will circle waypoint ", "That waypoint was set to Land",
+    "The aircraft says that it has NO geofence")
 # Said in full by the source with a word left open; here with the word in.
 SPELT_OUT = {
     "Requested \0": ("Requested ARM", "Requested ARM (forced)",
@@ -135,7 +136,11 @@ SPELT_OUT = {
     "again": ("No answer to the fly-to - see whether the aircraft does it, "
               "or press it again",
               "No answer to the altitude change - see whether the aircraft "
-              "does it, or press it again"),
+              "does it, or press it again",
+              "No answer to the speed change - see whether the aircraft "
+              "does it, or press it again",
+              "No answer to the loiter radius change - see whether the "
+              "aircraft does it, or press it again"),
     "\0 the \0: \0 of \0": ("Reading the mission: 3 of 9",
                             "Checking the geofence: 1 of 4"),
 }
@@ -144,6 +149,8 @@ WHOLE = ("No final answer from the aircraft - sending the mission again",
          "FENCE_ENABLE is 0, but the aircraft says a fence is still ON - hold "
          "Clear to delete the fence points",
          "Aircraft confirms geofence ON", "Aircraft confirms geofence OFF",
+         "Mission cut off - the aircraft MAY have a part of it. Try Start "
+         "Mission again.",
          "Read from the aircraft: 5 waypoints, no geofence")
 ECHOES = ("Loiter radius now ", "Terrain following is ",
           "Aircraft confirms geofence ", "Starting AUTO")
@@ -176,6 +183,8 @@ note("and the helper waits for no line that nobody says", not idle, idle)
 note("nor do the lines given here in full have another wording by now",
      all(part in (link_source + main_source).replace('"\n', "")
          for part in ("No final answer from the aircraft - sending the ",
+                      "Mission cut off - the aircraft MAY have a part of it. ",
+                      '"speed change"', '"loiter radius change"',
                       "FENCE_ENABLE is 0, but the aircraft says a fence is ",
                       "Aircraft confirms geofence %s",
                       "Read from the aircraft: ", '"fly-to"',
@@ -820,7 +829,8 @@ note("off by its setting and still on is not off",
      last(log)[1] == WARN and "still ON" in last(log)[2], last(log))
 
 log.hear("Writing 3 parameters...", 30.0)
-log.hear("Parameters: 2 written, 1 NOT written", 40.0)
+log.hear("Parameters: 2 written, 1 not confirmed - the aircraft may have it",
+         40.0)
 note("parameters not all written are not done", last(log)[1] == WARN,
      last(log))
 log.hear("Writing 1 parameter...", 41.0)

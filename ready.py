@@ -176,12 +176,13 @@ class Check:
             return Row("Battery", state, word, why)
         told = "%.0f %%, %s" % (r.left, volts)
         m = watch.mission(now)
+        # A landing, wherever that is, ends the mission: no way home after it.
+        then = "its landing" if m.end == "LAND" else "the way home"
         if m.word == "Enough":
             return Row("Battery", GOOD, word if state == GOOD else "Enough",
-                       told + " Enough for the mission and the way home.")
+                       told + " Enough for the mission and %s." % then)
         said = {
-            "Not enough": "It is not enough for the mission and the way "
-            "home.",
+            "Not enough": "It is not enough for the mission and %s." % then,
             "Too windy": "The wind is too strong for a part of the mission.",
             "Take care": "You would land with less than your reserve of "
             "%.0f %%." % m.reserve,
@@ -241,6 +242,7 @@ class Check:
     def mission(self):
         seen, name = self.seen, "Mission"
         count, drawn = seen["sent"], seen["drawn"]
+        aboard = seen.get("aboard")     # None: the plane does not say
         if not count and not drawn:
             return Row(name, NONE, "None", "MavGCS knows of none. Read on "
                        "the map shows what the plane has.")
@@ -250,7 +252,11 @@ class Check:
                     some(drawn, "waypoint") + (
                         " is" if drawn == 1 else " are"),
                     ": the plane has the mission from before" if count
-                    else "", "it" if drawn == 1 else "them")))
+                    and aboard != 0 else "", "it" if drawn == 1 else "them")))
+        if aboard == 0:
+            return Row(name, CARE, "Not on the plane", "The plane says that "
+                       "it has no mission. Update on the map sends this one "
+                       "again.")
         found = []              # (state, word, what is said of it)
         low = seen["lowest"]
         if low is not None and low <= 0.0:
@@ -260,6 +266,11 @@ class Check:
         if seen["unconfirmed"]:
             found.append((CARE, "Not confirmed", "It was sent, and the plane "
                           "has not confirmed it."))
+        elif aboard is not None and aboard != seen["items"]:
+            found.append((CARE, "Not sure", "The plane says that its mission "
+                          "has %s, and this one has %d. Read on the map shows "
+                          "what the plane has." % (
+                              some(aboard, "item"), seen["items"])))
         elif seen["other_link"]:
             found.append((CARE, "Not sure", "It was sent before the last "
                           "Disconnect. Read on the map shows what this plane "
@@ -305,6 +316,9 @@ class Check:
         if state == "waiting":
             return Row(name, CARE, "Not confirmed", "It was sent, and the "
                        "plane has not confirmed it.")
+        if state == "gone":
+            return Row(name, CARE, "Not on the plane", "The plane says that "
+                       "it has no geofence. Draw it again, and press Done.")
         if state == "off":
             return Row(name, NONE, "Switched off", "No geofence holds the "
                        "plane back.")

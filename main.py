@@ -1110,13 +1110,19 @@ class FlightStats:
         self.mah_end = None
         self.distance_m = 0.0
         # Seconds of this flight that nobody recorded, because the link was
-        # down. Only ever non-zero on a merged view.
+        # down or silent.
         self.unrecorded_s = 0.0
+        # The battery used in such a silence, and what it had used before the
+        # one that no newer figure came after yet.
+        self._silent_mah = 0.0
+        self._mah_before = None
         # On a merged view, what was used over the parts that distance_m
-        # covers - None if any of them had no figure. See _efficiency_text.
+        # covers; less than 0 where that is not known. See _efficiency_text.
         self.recorded_mah = None
         self.suspended = False
         self._last_pos = None
+        self._last_pos_at = None
+        self._mah_then = None
         # The flown path, for the KMZ export: (unix time, lat, lon, AMSL,
         # altitude above home). Wall-clock rather than monotonic, because
         # Google Earth wants real timestamps to animate against. Bounded
@@ -1142,6 +1148,7 @@ class FlightStats:
 
     def finish(self):
         self.end_time = time.monotonic()
+        self._note_silence(self.end_time)
 
     def suspend(self):
         """The link went while still armed.
@@ -1152,6 +1159,7 @@ class FlightStats:
         is not decided here.
         """
         self.end_time = time.monotonic()
+        self._note_silence(self.end_time)
         self.suspended = True
 
     # Beyond this, an earlier segment is not plausibly the same flight and
@@ -1219,7 +1227,7 @@ class FlightStats:
         m.ever_airborne = True
         m.unrecorded_s = max(
             0.0, (m.end_time - m.start_time) - sum(p.duration_s for p in parts)
-        )
+        ) + sum(p.unrecorded_s for p in parts)
         for p in parts:
             m._air_samples += p._air_samples
             m._ias_sum += p._ias_sum
@@ -1247,12 +1255,11 @@ class FlightStats:
                 m.mah_start = p.mah_start
             if p.mah_end is not None:
                 m.mah_end = p.mah_end
-        used = [None if p.mah_start is None or p.mah_end is None
-                else p.mah_end - p.mah_start for p in parts]
-        if None not in used:
-            # A counter that went backwards in any one of them spoils the
-            # sum just as it spoils the one: -1 says so.
-            m.recorded_mah = sum(used) if min(used) >= 0 else -1.0
+        used = [p._measured_mah() for p in parts]
+        # A counter that went backwards in any one of them spoils the sum
+        # just as it spoils the one, and so does one without a figure.
+        m.recorded_mah = (sum(used) if None not in used and min(used) >= 0
+                          else -1.0)
         return m
 
     @property
@@ -1291,11 +1298,36 @@ class FlightStats:
             self.climb_max = max(self.climb_max, climb)
             self.sink_max = max(self.sink_max, -climb)
 
+    def _measured_mah(self):
+        """What was used while the distance was measured, or None."""
+        if self.mah_start is None or self.mah_end is None:
+            return None
+        return self.mah_end - self.mah_start - self._silent_mah
+
     TRACK_MAX_POINTS = 250_000
+
+    # Silent for longer, the way it flew is not known: a straight line across
+    # five minutes of circling was 20 m. Up to this long that line is as good
+    # as the way itself.
+    SILENCE_S = 10.0
+
+    def _note_silence(self, now):
+        """Nothing was heard until now: told and not counted, as after a
+        Disconnect."""
+        if (self._last_pos_at is None
+                or now - self._last_pos_at <= self.SILENCE_S):
+            return
+        self.unrecorded_s += now - self._last_pos_at
+        self._last_pos = None
+        if self._mah_before is None:
+            self._mah_before = self._mah_then
 
     def on_position(self, lat, lon, alt_relative):
         if not self.running:
             return
+        now = time.monotonic()
+        self._note_silence(now)
+        self._last_pos_at, self._mah_then = now, self.mah_end
         self._alt = alt_relative
         self.alt_max = max(self.alt_max, alt_relative)
         if no_position(lat, lon):
@@ -1551,6 +1583,10 @@ class FlightStats:
             if mah is not None:
                 if self.mah_start is None:
                     self.mah_start = mah
+                if self._mah_before is not None:
+                    # A counter that began anew shows in the sum by itself.
+                    self._silent_mah += max(0.0, mah - self._mah_before)
+                    self._mah_before = None
                 self.mah_end = mah
 
     @staticmethod
@@ -1605,7 +1641,7 @@ class FlightStats:
             # while nobody measured the distance: only what was used while
             # it was being measured can be divided by it.
             if self.unrecorded_s > 0:
-                consumed = (-1.0 if self.recorded_mah is None
+                consumed = (self._measured_mah() if self.recorded_mah is None
                             else self.recorded_mah)
             out.append(("Efficiency", self._efficiency_text(consumed)))
         return out
@@ -1963,6 +1999,7 @@ class NumberBox(QDoubleSpinBox):
         super().focusOutEvent(event)
         if typed is not None:
             self.lineEdit().setText(typed)
+        self.put_in.emit(self.text())   # an emptied box has its number back
 
     def keyPressEvent(self, event):
         if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
@@ -2344,6 +2381,11 @@ class ParametersDialog(QDialog):
         # Edits waiting to be written: name -> new value. Kept apart from
         # the table so a filter or a re-sort cannot lose them.
         self._edits = {}
+        # Typed since the last Write, while that is still on its way.
+        self._typed_since = {}
+        # Written without an answer: name -> all that was sent. The aircraft
+        # may have it, so its old value is one to write as well.
+        self._unsure = {}
         # True while the table is being filled, so filling it does not
         # look like editing.
         self._loading = False
@@ -2372,6 +2414,7 @@ class ParametersDialog(QDialog):
         """Replace the table with a fresh reading."""
         self._params = dict(params)
         self._edits = {}
+        self._typed_since, self._unsure = {}, {}
         self._loading = True
         # Sorting while filling is both slow and wrong - rows move under
         # the insert - so it goes off for the duration.
@@ -2421,6 +2464,7 @@ class ParametersDialog(QDialog):
             # leaving something unsendable in the cell.
             self._set_cell(item, format_param_value(original, ptype), original)
             self._edits.pop(name, None)
+            self._typed_since.pop(name, None)
             self._mark_row(item.row(), False)
             self.status_label.setText("%s: %s - left unchanged" % (
                 name, "too large a number" if isinstance(wrong, OverflowError)
@@ -2429,8 +2473,10 @@ class ParametersDialog(QDialog):
             return
         if ptype in PARAM_INT_TYPES:
             value = float(int(round(value)))
-        changed = (abs(value - original) > 1e-9
-                   and not same_param_value(value, original))
+        changed = name in self._unsure or (
+            abs(value - original) > 1e-9
+            and not same_param_value(value, original))
+        self._typed_since[name] = value
         if changed:
             self._edits[name] = value
         else:
@@ -2467,13 +2513,22 @@ class ParametersDialog(QDialog):
 
     def _write(self):
         """Show what is about to change, then ask for it to be sent."""
+        if MACOS:
+            # A button takes no focus there: a value still being typed was
+            # left out of the question, and went out with the rest.
+            self.table.setFocus()
         if not self._edits:
             return
         lines = []
         for name in sorted(self._edits):
             old_value, ptype = self._params[name]
+            old = format_param_value(old_value, ptype)
+            if name in self._unsure:
+                old = " or ".join(dict.fromkeys([old] + [
+                    format_param_value(v, ptype)
+                    for v in self._unsure[name]]))
             lines.append("%s:  %s  ->  %s"
-                         % (name, format_param_value(old_value, ptype),
+                         % (name, old,
                             format_param_value(self._edits[name], ptype)))
         shown = "\n".join(lines[:15])
         if len(lines) > 15:
@@ -2486,6 +2541,7 @@ class ParametersDialog(QDialog):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
             return
+        self._typed_since = {}
         self.write_requested.emit(
             {n: (v, self._params[n][1]) for n, v in self._edits.items()})
 
@@ -2496,6 +2552,7 @@ class ParametersDialog(QDialog):
             return
         ptype = self._params[name][1]
         self._params[name] = (value, ptype)
+        self._unsure.pop(name, None)
         row = self._row_for(name)
         cell = None if row is None else self.table.item(row, 1)
         if (cell is not None and name not in self._edits
@@ -2521,12 +2578,29 @@ class ParametersDialog(QDialog):
         took = clamped = lost = 0
         for name, (wanted, got) in results.items():
             row = self._row_for(name)
+            newer = self._typed_since.pop(name, None)
             if got is None:
                 lost += 1
+                tried = self._unsure.setdefault(name, [])
+                if wanted not in tried:
+                    tried.append(wanted)
+                if newer is not None and name not in self._edits:
+                    # The old value, typed back: one to write, now.
+                    self._edits[name] = newer
+                    if row is not None:
+                        self._mark_row(row, True)
                 continue
             ptype = self._params.get(name, (0, 0))[1]
             self._params[name] = (got, ptype)
-            self._edits.pop(name, None)
+            self._unsure.pop(name, None)
+            if newer is None or same_param_value(newer, got):
+                self._edits.pop(name, None)
+            else:
+                # Typed while this one was being written: that stays.
+                self._edits[name] = newer
+                if row is not None:
+                    self._mark_row(row, True)
+                row = None
             if row is not None:
                 cell = self.table.item(row, 1)
                 if cell is not None:
@@ -2541,7 +2615,8 @@ class ParametersDialog(QDialog):
         if clamped:
             parts.append("%d changed by the aircraft" % clamped)
         if lost:
-            parts.append("%d NOT written - still edited" % lost)
+            parts.append("%d not confirmed: the aircraft may have %s - still "
+                         "edited" % (lost, "it" if lost == 1 else "them"))
         self.status_label.setText(", ".join(parts))
         self._refresh_write_button()
 
@@ -4036,9 +4111,11 @@ class UpdateDialog(QDialog):
             self.action_btn.setText("Download")
             self.status.setText(
                 "Downloads the zip - it does not install over your current "
-                "copy. Unzip it and replace your MavGCS folder; your "
-                "settings and map caches are stored elsewhere and are left "
-                "alone."
+                "copy. Unzip it and "
+                + ("put MavGCS.app in your Applications folder, in place of "
+                   "the one there" if MACOS else "replace your MavGCS folder")
+                + "; your settings and map caches are stored elsewhere and "
+                "are left alone."
             )
         else:
             self.action_btn.hide()
@@ -4095,9 +4172,11 @@ class UpdateDialog(QDialog):
         self.bar.setFormat("Done")
         self.status.setText(
             f"Saved and checksum verified:\n{path}\n\n"
-            "Close MavGCS, unzip this over a new folder, and run the new "
-            "MavGCS.exe. Your settings and caches are kept separately and "
-            "carry over."
+            "Close MavGCS, unzip this"
+            + (", put the new MavGCS.app in your Applications folder in "
+               "place of the old one, and open it" if MACOS else
+               " over a new folder, and run the new MavGCS.exe")
+            + ". Your settings and caches are kept separately and carry over."
         )
         self.action_btn.setText("Open Folder")
 
@@ -5127,7 +5206,7 @@ class MainWindow(QMainWindow):
         self._sent_alts, self._aboard_alts = {}, {}     # and its heights
         # How high the mission is above the ground, and of which request to
         # the worker that is the answer: (asked, of points, of legs).
-        self._clearance_asked, self._clearances = None, (None, {}, {})
+        self._clearance_asked, self._clearances = None, (None, {}, {}, set())
         # SYS_STATUS's own remaining-percent figure, shown beneath the
         # verdict. Not an input to it: the estimate works in mAh, which
         # is the honest unit, while this is the autopilot's own reading.
@@ -5240,6 +5319,8 @@ class MainWindow(QMainWindow):
         self._fence_clicked = False
         # The aircraft has said that the fence drawn here is on.
         self._fence_was_on = False
+        # The aircraft said that it has no fence, with this one on the map.
+        self._fence_lost = False
         # Done, with nothing drawn: the stored fence on again. "asked" while
         # it is read whether it is the one on the map, "sent" until the
         # aircraft says that it is on, "unsure" if it did not. Else None.
@@ -5861,12 +5942,17 @@ class MainWindow(QMainWindow):
                 # is measured from, and the worker is what turns one into
                 # the other.
                 points.append((wp["id"], wp["lat"], wp["lon"], float(alt),
-                               wp.get("frame", "RELATIVE")))
+                               wp.get("frame", "RELATIVE"))
+                              + ((True,) if MainWindow._lands(wp) else ()))
             # No leg from the end of this route to the start of the next.
             if points:
                 ends.append(points[-1][0])
         self.wp_terrain_worker.check(self._home_alt_amsl, points, ends)
         self._clearance_asked = (self._home_alt_amsl, points, ends)
+
+    @staticmethod
+    def _lands(wp):
+        return wp.get("cmd") in ("LAND", "VTOL_LAND")
 
     def _mission_routes(self):
         """The waypoints as routes, each in flight order and each point
@@ -5948,10 +6034,16 @@ class MainWindow(QMainWindow):
         self.map_view.set_waypoint_clearances(clearances)
         self.map_view.set_leg_clearances(legs)
         self._clearances = (self._clearance_asked, dict(clearances),
-                            {(a, b): margin for a, b, margin in legs})
+                            {(a, b): margin for a, b, margin, *_ in legs},
+                            {(a, b) for a, b, _m, *partly in legs if partly})
 
+        # A landing is meant to reach the ground, give or take.
+        landings = {wp["id"] for wp in self._mission_points()
+                    if MainWindow._lands(wp)}
+        clearances = [(i, m) for i, m in clearances if i not in landings
+                      or m <= -WaypointTerrainWorker.LAND_UNDER_M]
         bad = [wp_id for wp_id, margin in clearances if margin <= 0.0]
-        bad_legs = [(a, b) for a, b, margin in legs if margin <= 0.0]
+        bad_legs = [(a, b) for a, b, margin, *_ in legs if margin <= 0.0]
         state = (bad, bad_legs)
         if (bad or bad_legs) and state != self._last_terrain_warning:
             parts = []
@@ -5962,7 +6054,7 @@ class MainWindow(QMainWindow):
                              % (len(bad), "" if len(bad) == 1 else "s",
                                 abs(worst)))
             if bad_legs:
-                worst = min(m for _a, _b, m in legs if m <= 0.0)
+                worst = min(m for _a, _b, m, *_ in legs if m <= 0.0)
                 parts.append("%d leg%s cross terrain (worst %.0f m under)"
                              % (len(bad_legs), "" if len(bad_legs) == 1 else "s",
                                 abs(worst)))
@@ -6986,6 +7078,10 @@ class MainWindow(QMainWindow):
         if message.startswith("ACK:"):
             self.ack_label.setText(message)
         else:
+            if message.startswith("Requested speed change"):
+                # Said before it is sent. An answer to the one before it
+                # would stand there as the answer to this.
+                self.ack_label.setText("")
             self.command_label.setText(message)
             # Whatever was there is now overwritten by real feedback, so
             # it is no longer ours to clear.
@@ -7098,14 +7194,16 @@ class MainWindow(QMainWindow):
         state = link.read_fence_state() if link else None
         if self._pending_fence or self._fence_again:
             state = "waiting"
-        outside, legs = (([], []) if state == "off"
+        elif self._fence_lost and state == "off" and link.fence_gone:
+            state = "gone"
+        outside, legs = (([], []) if state in ("off", "gone")
                          else self._last_fence_warning)
         # A landing is meant to go down to the ground.
         air = [wp["id"] for wp in sent
                if wp.get("cmd") not in ("LAND", "VTOL_LAND")]
         ways = [(a["id"], b["id"]) for a, b in zip(sent, sent[1:])
                 if a["id"] in air and b["id"] in air]
-        asked, points, along = self._clearances
+        asked, points, along, partly = self._clearances
         if asked != self._clearance_asked:
             points, along = {}, {}      # of before the last change
         margins = [points[i] for i in air if i in points] + [
@@ -7113,13 +7211,16 @@ class MainWindow(QMainWindow):
         fix = self._last_fix
         placed = (self._placed and fix is not None
                   and abs(time.time() - fix["at"]) < 5.0)
-        zones = None if self._read_fence is None else [
+        zones = None if self._read_fence is None or self._fence_lost else [
             z for z in self._read_fence if z[0] != "return"]
         return {
             "armed": self._armed,
             # Its height goes with the link, the place stays for the KMZ.
             "home": None if self._home_alt_amsl is None else self._home_pos,
             "drawn": len(self._waypoint_queue), "sent": len(sent),
+            # What the aircraft says it has, and what it was sent.
+            "aboard": link.mission_total if link else None,
+            "items": sum(len(self._to_send(wp)) for wp in sent),
             "unconfirmed": self._mission_unconfirmed,
             "other_link": self._mission_link is None
             or self._mission_link() is not link,
@@ -7127,7 +7228,8 @@ class MainWindow(QMainWindow):
             "outside": len(ids.intersection(outside)),
             "legs_outside": sum(ids.issuperset(way) for way in legs),
             "lowest": min(margins) if margins else None,
-            "ground_known": len(margins) == len(air) + len(ways),
+            "ground_known": len(margins) == len(air) + len(ways)
+            and not partly.intersection(ways),
             "fence": state, "fence_known": bool(self._fence_points),
             "shapes": None if zones is None else len(zones),
             "in_fence": point_in_fence(fix["lat"], fix["lon"],
@@ -7186,6 +7288,9 @@ class MainWindow(QMainWindow):
         return {
             "heard_ago": self.link.heard_ago() if self.link else None,
             "flying": flying, "airspeed": way.airspeed_mps,
+            "mode": self._mode, "target": (
+                None if None in (self._wp_bearing, self._wp_dist)
+                else (self._wp_bearing, self._wp_dist)),
             "capacity": way.capacity_mah, "low_mah": way.reserve_mah,
             "used": way.consumed_mah, "amps": way.average_amps(),
             "dist": way.dist_home_m, "home_bearing": way.home_bearing_deg,
@@ -7478,10 +7583,20 @@ class MainWindow(QMainWindow):
 
     def on_fence_on_unanswered(self):
         """Whether it is on, nobody knows: it is being asked."""
+        if (self._read_fence is None and self._fence_points
+                and not (self._pending_fence or self._fence_was_on)):
+            # The one just drawn and accepted: stored there, as after Read.
+            self._fence_as_stored()
+            self._fence_again = "sent"
         if self._fence_again == "sent" and self.link:
             self._fence_again = "unsure"
             self.link.hear_fence_afresh()
             self._show_read_fence_state()
+
+    def _fence_as_stored(self):
+        """The fence sent from here, shown as one that was read."""
+        self._read_fence = [("in", self._fence_points, 0.0)]
+        self.map_view.show_read_fence(self._read_fence)
 
     def _drop_fence_again(self):
         """This link is closed: no answer comes any more."""
@@ -7494,7 +7609,7 @@ class MainWindow(QMainWindow):
         points stay there, so it stays on the map, and is shown as off once
         the aircraft says so. Anything else is off the map."""
         stays = []
-        if not self._pending_fence:
+        if not (self._pending_fence or self._fence_lost):
             # One on its way has begun with the aircraft forgetting this.
             stays = self._read_fence or (
                 [("in", self._fence_points, 0.0)] if self._fence_points
@@ -7525,7 +7640,7 @@ class MainWindow(QMainWindow):
     def _fence_off_the_map(self):
         """Nothing is held as a fence any more. The link, or None."""
         self._fence_again = None
-        self._fence_was_on = False
+        self._fence_was_on = self._fence_lost = False
         self._pending_fence = []
         self._fence_points = []
         self._read_fence = None
@@ -7543,7 +7658,7 @@ class MainWindow(QMainWindow):
         if self._pending_fence:
             self.map_view.set_fence_accepted(self._pending_fence)
             self._read_fence = None
-            self._fence_was_on = False
+            self._fence_was_on = self._fence_lost = False
             self._fence_points = self._pending_fence
             self._pending_fence = []
             self._recheck_fence_containment()
@@ -7557,7 +7672,7 @@ class MainWindow(QMainWindow):
         """
         self._pending_fence = []
         self._fence_points = []
-        self._fence_was_on = False
+        self._fence_was_on = self._fence_lost = False
         if (self._read_fence and self.link
                 and self.link.fence_state() == "off"):
             # It is the drawing that failed, not this one.
@@ -7587,6 +7702,8 @@ class MainWindow(QMainWindow):
             return
         self._fence_again = None
         said = "Aircraft confirms geofence %s" % ("ON" if enabled else "OFF")
+        if enabled and self.link and self.link.fence_gone:
+            said = "FENCE_ENABLE is 1, but the aircraft has no geofence"
         if not enabled:
             clicked, self._fence_clicked = self._fence_clicked, False
             if self.link and self.link.fence_state() in ("on", "reported"):
@@ -7602,8 +7719,7 @@ class MainWindow(QMainWindow):
                 and self._fence_points and not self._pending_fence):
             # It was on, and was switched off from elsewhere: stored there
             # and off, as after Clear, and shown as after Clear.
-            self._read_fence = [("in", self._fence_points, 0.0)]
-            self.map_view.show_read_fence(self._read_fence)
+            self._fence_as_stored()
         self._fence_was_on = enabled and self._read_fence is None
         if self._read_fence is not None:
             self._show_read_fence_state()
@@ -7616,8 +7732,27 @@ class MainWindow(QMainWindow):
         if (self._fence_again == "unsure" and self.link
                 and not self.link.fence_on_unsure):
             self._fence_again = None        # it has said now
+        if self.link and self.link.fence_gone and not self._fence_lost:
+            self._on_no_fence()
         if self._read_fence is not None:
             self._show_read_fence_state()
+
+    def _on_no_fence(self):
+        """The aircraft says that it has no fence: another ground station
+        deleted it, or this is another aircraft. Whatever fence it has one
+        day, it is not the one on the map."""
+        was_on = self._fence_was_on or self.link.fence_is_set()
+        if (self._read_fence is None and self._fence_points
+                and not self._pending_fence):
+            self._fence_as_stored()
+        self._fence_was_on = False
+        if self._read_fence:
+            self._fence_lost = True
+            self._fence_again = None
+        if was_on:
+            self.on_command_feedback(
+                "The aircraft says that it has NO geofence - nothing holds "
+                "it back")
 
     # ---- Read: what is on the aircraft, put on the map --------------------
 
@@ -7691,6 +7826,7 @@ class MainWindow(QMainWindow):
         self._mark_active_waypoint()
         if read.fence is not None:
             self._pending_fence = []
+            self._fence_lost = False
             self._read_fence = read.fence
             self.map_view.show_read_fence(read.fence)
             if (self._fence_again == "unsure"
@@ -7734,6 +7870,9 @@ class MainWindow(QMainWindow):
         if self._fence_again:
             # Neither: it is on its way, or was not answered.
             state = "unknown" if self._fence_again == "unsure" else "waiting"
+        if self._fence_lost:
+            state = ("gone" if self.link and self.link.fence_gone
+                     else "changed")
         self.map_view.set_read_fence_state(state or "unknown")
         zones = [z for z in self._read_fence if z[0] != "return"]
         plain = (state in ("on", "reported")
@@ -8316,6 +8455,7 @@ class MainWindow(QMainWindow):
                 sent = wp in self._sent_mission
                 if sent:
                     self._aboard_cmds.setdefault(wp["id"], was)
+                self._recheck_waypoint_terrain()    # a landing: another rule
                 self.on_command_feedback(
                     "Waypoint set to %s" % self.WAYPOINT_CMD_NAMES[cmd]
                     + (" - press Update to send it" if sent else "")
@@ -8835,6 +8975,7 @@ class MainWindow(QMainWindow):
         old_link = getattr(self, "link", None)
         if old_link is not None:
             old_link.stop()
+            self._on_mission_cut_off(old_link.cut_off_mission_upload())
             self._drop_fence_again()
         # Connect again until this one is up: Add Link means "to the
         # aircraft already connected", and there is none yet.
@@ -8846,7 +8987,15 @@ class MainWindow(QMainWindow):
         self._show_link_message("Connecting...")
         self._connect_link(connection_string)
 
+    def _on_mission_cut_off(self, said):
+        """The link was closed with the mission still on its way: it was
+        shown as sent, all of it, and the aircraft flew the part it had."""
+        if said:
+            self.on_mission_start_failed()      # does nothing for an Update
+            self.on_command_feedback(said)
+
     def on_disconnect_requested(self):
+        cut_off = None
         if self.link is not None:
             self.link.stop()
             # What it had already sent is delivered now, before everything
@@ -8860,6 +9009,7 @@ class MainWindow(QMainWindow):
                 # Left as it was, the old one came back as "armed" on
                 # connecting again, and the aircraft had none.
                 self.on_fence_failed("disconnected")
+            cut_off = self.link.cut_off_mission_upload()
             self.link = None
             self._drop_fence_again()
         self.connection_panel.set_connected(False)
@@ -8870,6 +9020,7 @@ class MainWindow(QMainWindow):
         self._link_message_shown = False
         self.ack_label.setText("")
         self._on_link_gone()
+        self._on_mission_cut_off(cut_off)
 
     def on_tile_cache_limit(self, megabytes):
         self.tile_server.set_size_limit(int(megabytes) * 1024 * 1024)
