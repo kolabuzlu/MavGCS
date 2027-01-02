@@ -10,7 +10,7 @@
 
 ![MavGCS running on a desktop monitor, two laptops, a tablet and a radio controller, set out on a table in a field under the title FPV Ground Control Station](mavgcstabletoplogosmall.png)
 
-A ground control station software for **MAVLink** protocol. 🛩️
+A ground control station software for **MAVLink** protocol, with AI Helper. 🛩️
 
 It works with **Ardupilot**, **PX4** (Bi-directional) or **INAV** (Uni-directional).
 
