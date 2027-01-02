@@ -37,7 +37,9 @@ def no_network(*_a, **_k):
 
 urllib.request.urlopen = no_network
 
-from PySide6.QtCore import QEventLoop
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QObject
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QNativeGestureEvent, QPointingDevice
 from PySide6.QtWidgets import QApplication
 
 import main as app_main
@@ -89,6 +91,9 @@ def js(code):
 
 spin(60, lambda: view._page_ready)
 note("the map is there", js("return typeof map.getZoom();") == "number")
+# With PySide6 6.12.1 it was not: see requirements.txt.
+spin(10, lambda: js("return !!bridge;"))
+note("and what is pressed on it reaches the program", js("return !!bridge;"))
 
 print("1. the word Leaflet")
 at = view.url().toString()
@@ -173,6 +178,62 @@ js(WHEEL % ("true", "map.getContainer()"))
 spin(1.0)
 note("over the map it zooms the map, as before",
      js("return map.getZoom();") > zoom, (zoom, js("return map.getZoom();")))
+
+# On a Mac two fingers tapped twice enlarged it as well, and since the above
+# no pinch brought it back. Windows has no such gesture: there this only
+# shows what the map is given.
+class Given(QObject):
+    """The gestures that get as far as the page."""
+
+    def __init__(self):
+        super().__init__()
+        self.kinds = []
+
+    def eventFilter(self, _watched, event):
+        if event.type() == QEvent.Type.NativeGesture:
+            self.kinds.append(event.gestureType())
+        return False
+
+
+def gesture(kind, at, value=0.0):
+    to = view.focusProxy()
+    QCoreApplication.sendEvent(to, QNativeGestureEvent(
+        kind, QPointingDevice.primaryPointingDevice(), 2, QPointF(at),
+        QPointF(at), QPointF(to.mapToGlobal(at)), value, QPointF(0, 0)))
+
+
+TAP, PINCH = (Qt.NativeGestureType.SmartZoomNativeGesture,
+              Qt.NativeGestureType.ZoomNativeGesture)
+given = Given()
+rose_at = QPoint(*[int(v) for v in js(
+    "var b = %s.getBoundingClientRect();"
+    "return [b.left + b.width / 2, b.top + b.height / 2];" % rose)])
+was_mac = getattr(map_view, "MACOS", None)
+for mac in (False, True):
+    map_view.MACOS = mac
+    view.focusProxy().removeEventFilter(view)
+    view.focusProxy().installEventFilter(given)
+    view._on_load_finished(True)        # asked first, if it asks at all
+    del given.kinds[:]
+    if mac or sys.platform != "darwin":
+        gesture(TAP, rose_at)
+        spin(1.0)
+    gesture(PINCH, rose_at)
+    spin(0.3)
+    if mac:
+        note("two fingers tapped twice, on a Mac: not given to the page",
+             given.kinds == [PINCH], given.kinds)
+        note("  and it is as large as before",
+             js("return window.visualViewport.scale;") == 1,
+             js("return window.visualViewport.scale;"))
+    else:
+        note("Windows: every gesture is given to it, as before",
+             given.kinds == ([PINCH] if sys.platform == "darwin"
+                             else [TAP, PINCH]), given.kinds)
+view.focusProxy().removeEventFilter(given)
+map_view.MACOS = was_mac
+if was_mac is not True:
+    view.focusProxy().removeEventFilter(view)
 
 print("4. a window left open over Start Mission")
 js("""

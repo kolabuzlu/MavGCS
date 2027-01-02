@@ -14,12 +14,14 @@ QWebChannel bridge so a map click can call back into Python (used for the
 
 import json
 import os
+import sys
 
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtCore import QUrl, QObject, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QUrl, QObject, Qt, Signal, Slot
 
+MACOS = sys.platform == "darwin"
 
 
 def _clear_browser_cache():
@@ -4762,6 +4764,19 @@ class MapView(QWebEngineView):
         held, self._pending_js = self._pending_js, []
         for script in held:
             self.page().runJavaScript(script)
+        # What shows the page is there only now.
+        if MACOS and self.focusProxy() is not None:
+            self.focusProxy().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        """macOS only, see _on_load_finished. Two fingers tapped twice on the
+        trackpad enlarged the whole page, to three times its size over the
+        compass: the other panels were out of sight, and a pinch over a panel
+        does not bring them back. The map itself is zoomed by the pinch."""
+        if (event.type() == QEvent.Type.NativeGesture and event.gestureType()
+                == Qt.NativeGestureType.SmartZoomNativeGesture):
+            return True
+        return super().eventFilter(watched, event)
 
     def update_position(self, lat: float, lon: float, heading: float = 0.0):
         self._run_js(f"updatePosition({lat}, {lon}, {heading});")

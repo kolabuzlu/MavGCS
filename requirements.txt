@@ -1,4 +1,7 @@
-PySide6
+# With 6.12.1 the map's page comes up without qwebchannel.js, and nothing that
+# is pressed on the map reaches the program (seen on GitHub, 2027-01-02).
+# Until that is understood: the last one before it.
+PySide6<6.12
 # 2.4.50 on Windows sends from the port it sends to, so an outgoing UDP link
 # to a program on the same computer talks to itself (put right after it).
 pymavlink!=2.4.50

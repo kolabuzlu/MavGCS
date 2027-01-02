@@ -232,11 +232,27 @@ plane._tell("FENCE_ENABLE")             # 1, as it was left
 beats(plane, 0.5)
 note("  FENCE_ENABLE at 1 is not called a fence that is on", not heard(ON)
      and '"gone"' in label(), (lines, label()))
+link = connect(plane)                   # it is read again, and 1 as it was
+note("connected again: FENCE_ENABLE is heard before it is known that there "
+     "is none", beats(plane, 3.0, lambda: heard(ON)), lines)
+beats(plane, 5.0, lambda: heard("has NO geofence"))
+beats(plane, 1.5)
+about = [line for line in lines if "geofence" in line]
+note("  so it is said again, once, and ON is not the last word",
+     [ON in about, len([s for s in about if "NO geofence" in s]),
+      "NO geofence" in about[-1]] == [True, 1, True]
+     and '"gone"' in label(), (about, label()))
+plane._tell("FENCE_ENABLE")
+beats(plane, 1.0)
+note("  nor after one more word about the setting", "no geofence" in [
+    line for line in lines if "geofence" in line][-1]
+     and len([s for s in lines if "NO geofence" in s]) == 1, lines)
 plane.items[1] = [(M.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION, 0,
                    (4, 0, 0, 0), a + 1, b, 0.0) for a, b in BOX]
 note("another one put there: not taken for the one on the map",
      beats(plane, 4.0, lambda: '"changed"' in label())
      and w._helper_check()["in_fence"] is None, label())
+lines.clear()
 w.on_fence_requested(BOX)
 note("drawn again and sent: on", beats(plane, 5.0, lambda: heard(ON))
      and not getattr(w, "_fence_lost", True) and w._helper_check()["fence"] == "on",

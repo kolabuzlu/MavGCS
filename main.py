@@ -7702,7 +7702,8 @@ class MainWindow(QMainWindow):
             return
         self._fence_again = None
         said = "Aircraft confirms geofence %s" % ("ON" if enabled else "OFF")
-        if enabled and self.link and self.link.fence_gone:
+        gone = bool(self.link and self.link.fence_gone)
+        if enabled and gone:
             said = "FENCE_ENABLE is 1, but the aircraft has no geofence"
         if not enabled:
             clicked, self._fence_clicked = self._fence_clicked, False
@@ -7720,7 +7721,10 @@ class MainWindow(QMainWindow):
             # It was on, and was switched off from elsewhere: stored there
             # and off, as after Clear, and shown as after Clear.
             self._fence_as_stored()
-        self._fence_was_on = enabled and self._read_fence is None
+        # Said to be on after a new Connect, before it is known that there is
+        # none any more: then it has to be said again. See on_fence_word.
+        self._fence_was_on = enabled and (
+            self._read_fence is None or (self._fence_lost and not gone))
         if self._read_fence is not None:
             self._show_read_fence_state()
         else:
@@ -7732,7 +7736,8 @@ class MainWindow(QMainWindow):
         if (self._fence_again == "unsure" and self.link
                 and not self.link.fence_on_unsure):
             self._fence_again = None        # it has said now
-        if self.link and self.link.fence_gone and not self._fence_lost:
+        if self.link and self.link.fence_gone and (
+                self._fence_was_on or not self._fence_lost):
             self._on_no_fence()
         if self._read_fence is not None:
             self._show_read_fence_state()
